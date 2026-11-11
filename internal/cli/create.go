@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"mapmygo/internal/config"
+	"mapmygo/internal/create"
 	"mapmygo/internal/inputs"
 )
 
@@ -39,6 +40,8 @@ func runCreate(args []string) error {
 	batch := fs.Int("batch-size", 0, "tiles per database transaction")
 	minZoom := fs.Int("min-zoom", 0, "lowest zoom level to generate")
 	maxZoom := fs.Int("max-zoom", 0, "highest zoom level to generate")
+	memoryGB := fs.Int("memory-limit", 0, "memory limit in GB (default 8)")
+	tempDir := fs.String("temp-dir", "", "directory for temporary files (default: the system temp directory)")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -76,6 +79,12 @@ func runCreate(args []string) error {
 	if set["max-zoom"] {
 		cfg.MaxZoom = *maxZoom
 	}
+	if set["memory-limit"] {
+		cfg.MemoryLimitGB = *memoryGB
+	}
+	if set["temp-dir"] {
+		cfg.TempDir = *tempDir
+	}
 
 	if isInteractive(*interactive, *configPath) {
 		extra := []field{readOnlyField("Input files (from the command line)", fileNames(positional))}
@@ -101,5 +110,9 @@ func runCreate(args []string) error {
 	if _, err := os.Stat(cfg.Output); err == nil {
 		return fmt.Errorf("%s already exists; choose another --output", cfg.Output)
 	}
-	return errors.New("create is not built yet: the PBF reader and tiling are the next step")
+	return create.Run(create.Options{
+		Inputs: positional,
+		Output: cfg.Output,
+		Config: cfg,
+	})
 }

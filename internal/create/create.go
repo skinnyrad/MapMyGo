@@ -1,0 +1,345 @@
+// Package create runs the full conversion from OSM PBF files and ocean polygons
+// to an MBTiles file. Every step reports progress through internal/progress.
+package create
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime"
+	"runtime/debug"
+	"sort"
+	"strconv"
+	"syscall"
+	"time"
+
+	"mapmygo/internal/classify"
+	"mapmygo/internal/config"
+	"mapmygo/internal/inputs"
+	"mapmygo/internal/mbtiles"
+	"mapmygo/internal/osm"
+	"mapmygo/internal/progress"
+	"mapmygo/internal/tiler"
+)
+
+// Options describes one conversion.
+type Options struct {
+	Inputs []string // PBF files and ocean polygon files, detected by content
+	Output string
+	Config config.Config
+}
+
+// Run builds the MBTiles file. It fails if Output already exists.
+func Run(opts Options) error {
+	cfg := opts.Config
+	workers := cfg.Workers
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+	}
+	start := time.Now()
+
+	// The memory limit is a soft target: the garbage collector works harder as
+	// the heap nears it. Node and reference data live in memory-mapped files, so
+	// they are paged by the operating system rather than held in the heap.
+	limit := cfg.MemoryLimitGB
+	if limit <= 0 {
+		limit = config.Default().MemoryLimitGB
+	}
+	debug.SetMemoryLimit(int64(limit) << 30)
+
+	var pbfs, oceans []string
+	for _, p := range opts.Inputs {
+		k, err := inputs.Detect(p)
+		if err != nil {
+			return err
+		}
+		switch k {
+		case inputs.PBF:
+			pbfs = append(pbfs, p)
+		case inputs.Shapefile:
+			oceans = append(oceans, p)
+		default:
+			return fmt.Errorf("%s: %s is not a valid create input", p, k)
+		}
+	}
+	if len(pbfs) == 0 && len(oceans) == 0 {
+		return fmt.Errorf("no inputs given")
+	}
+	if _, err := os.Stat(cfg.Output); err == nil {
+		return fmt.Errorf("%s already exists", cfg.Output)
+	}
+
+	if err := checkDisk(cfg, pbfs, workers); err != nil {
+		return err
+	}
+
+	tempDir, cleanup, err := makeTempDir(cfg.TempDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	// Remove the temporary files if the run is interrupted, so they are not left behind.
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(interrupts)
+	go func() {
+		if _, ok := <-interrupts; ok {
+			cleanup()
+			os.Exit(130)
+		}
+	}()
+	fmt.Fprintf(os.Stderr, "temporary files: %s\nmemory limit: %d GB, workers: %d\n", tempDir, limit, workers)
+
+	data, err := osm.NewData(tempDir, workers)
+	if err != nil {
+		return err
+	}
+	defer data.Close()
+
+	for _, p := range pbfs {
+		if err := readPass(data, p, "pass 1 of 2: relations", (*osm.Data).ReadRelations); err != nil {
+			return err
+		}
+	}
+	for _, p := range pbfs {
+		if err := readPass(data, p, "pass 2 of 2: nodes and ways", (*osm.Data).ReadElements); err != nil {
+			return err
+		}
+	}
+	st := progress.Start("finishing reads", "items", 0)
+	if err := data.Finalize(); err != nil {
+		st.Finish()
+		return err
+	}
+	st.Finish()
+
+	for _, p := range oceans {
+		st := progress.Start("ocean polygons: "+p, "shapes", 0)
+		n, err := data.ReadOcean(p, st)
+		st.Finish()
+		fmt.Fprintf(os.Stderr, "    %d polygons overlap the input area\n", n)
+		if err != nil {
+			return err
+		}
+	}
+
+	st = progress.Start("resolving node references", "ways", int64(data.WayCount()))
+	if err := data.Resolve(st); err != nil {
+		st.Finish()
+		return err
+	}
+	st.Finish()
+
+	st = progress.Start("assembling multipolygons", "relations", int64(data.RelationCount()))
+	if err := data.BuildRelations(st); err != nil {
+		st.Finish()
+		return err
+	}
+	st.Finish()
+
+	enabled, minZoom := kindTables(cfg)
+	db, err := mbtiles.Create(cfg.Output)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	batch := make([]mbtiles.Tile, 0, cfg.BatchSize)
+	written := int64(0)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := db.Put(batch); err != nil {
+			return err
+		}
+		written += int64(len(batch))
+		batch = batch[:0]
+		return nil
+	}
+
+	tileStart := time.Now()
+	_, err = tiler.Generate(data, tiler.Options{
+		MinZoom:     cfg.MinZoom,
+		MaxZoom:     cfg.MaxZoom,
+		Workers:     workers,
+		KindEnabled: enabled,
+		KindMinZoom: minZoom,
+		StartStage: func(total int64) *progress.Stage {
+			return progress.Start("writing tiles", "feature-tiles", total)
+		},
+	}, func(t tiler.Tile) error {
+		batch = append(batch, mbtiles.Tile{Z: t.Z, X: t.X, Y: t.Y, Data: t.Data})
+		if len(batch) >= cfg.BatchSize {
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "    %d tiles written in %s\n", written, time.Since(tileStart).Round(time.Second))
+
+	st = progress.Start("writing metadata", "", 0)
+	meta, err := metadata(cfg, data, enabled, minZoom)
+	if err != nil {
+		st.Finish()
+		return err
+	}
+	if err := db.SetMetadata(meta); err != nil {
+		st.Finish()
+		return err
+	}
+	st.Finish()
+	fmt.Fprintf(os.Stderr, "done: %s in %s\n", cfg.Output, time.Since(start).Round(time.Second))
+	return nil
+}
+
+// readPass runs one pass over a PBF file with a progress stage counting bytes.
+func readPass(data *osm.Data, path, name string, pass func(*osm.Data, string, *progress.Stage) error) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	st := progress.Start(name+": "+path, "bytes", info.Size())
+	err = pass(data, path, st)
+	st.Finish()
+	return err
+}
+
+// Measured on a 4.2 GB US South extract: node records take about 2.1x the PBF
+// size, way references about 1.2x, and the output about 0.7x. The estimate is
+// deliberately generous so that a run does not start and then fail partway.
+const (
+	tempFactor   = 3.6
+	outputFactor = 0.8
+)
+
+// checkDisk refuses to start when the estimated temporary and output space
+// exceeds what is free. Unknown free space (some platforms) skips the check.
+func checkDisk(cfg config.Config, pbfs []string, workers int) error {
+	var pbfBytes int64
+	for _, p := range pbfs {
+		if info, err := os.Stat(p); err == nil {
+			pbfBytes += info.Size()
+		}
+	}
+	need := int64(float64(pbfBytes) * (tempFactor + outputFactor))
+	dir := cfg.TempDir
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	free := freeBytes(dir)
+	if free < 0 {
+		return nil
+	}
+	if free < need {
+		return fmt.Errorf("not enough disk space: about %s needed in %s, %s free (use --temp-dir to choose another location)",
+			humanBytes(need), dir, humanBytes(free))
+	}
+	fmt.Fprintf(os.Stderr, "disk: about %s needed, %s free in %s\n", humanBytes(need), humanBytes(free), dir)
+	return nil
+}
+
+func humanBytes(n int64) string {
+	const gb = 1 << 30
+	return fmt.Sprintf("%.1f GB", float64(n)/gb)
+}
+
+func makeTempDir(parent string) (string, func(), error) {
+	dir, err := os.MkdirTemp(parent, "mmg-create-")
+	if err != nil {
+		return "", nil, err
+	}
+	return dir, func() { os.RemoveAll(dir) }, nil
+}
+
+// kindTables turns the layer settings into per-kind enabled flags and minimum zooms.
+// A kind's minimum zoom is the larger of its default and its layer's setting.
+func kindTables(cfg config.Config) ([]bool, []int) {
+	enabled := make([]bool, len(classify.Kinds))
+	minZoom := make([]int, len(classify.Kinds))
+	for i, k := range classify.Kinds {
+		l, ok := cfg.Layers[k.Layer]
+		enabled[i] = !ok || l.Enabled
+		minZoom[i] = k.MinZoom
+		if ok && l.MinZoom > minZoom[i] {
+			minZoom[i] = l.MinZoom
+		}
+	}
+	return enabled, minZoom
+}
+
+// metadata builds the MBTiles metadata, including the vector_layers list that
+// clients and the style system use to see what each layer contains.
+func metadata(cfg config.Config, data *osm.Data, enabled []bool, minZoom []int) (map[string]string, error) {
+	type layerInfo struct {
+		id      string
+		minZoom int
+		maxZoom int
+		fields  map[string]string
+	}
+	layers := map[string]*layerInfo{}
+	for i, k := range classify.Kinds {
+		if !enabled[i] {
+			continue
+		}
+		l := layers[k.Layer]
+		if l == nil {
+			l = &layerInfo{id: k.Layer, minZoom: cfg.MaxZoom, fields: map[string]string{"class": "String"}}
+			layers[k.Layer] = l
+		}
+		l.minZoom = min(l.minZoom, minZoom[i])
+		l.maxZoom = cfg.MaxZoom
+		switch k.Layer {
+		case "boundary":
+			l.fields["admin_level"] = "Number"
+		case "poi", "place", "mountain_peak", "aerodrome_label":
+			l.fields["name"] = "String"
+		case "housenumber":
+			l.fields["housenumber"] = "String"
+		}
+	}
+
+	ids := make([]string, 0, len(layers))
+	for id := range layers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var vectorLayers []map[string]any
+	for _, id := range ids {
+		l := layers[id]
+		vectorLayers = append(vectorLayers, map[string]any{
+			"id":      l.id,
+			"fields":  l.fields,
+			"minzoom": l.minZoom,
+			"maxzoom": l.maxZoom,
+		})
+	}
+	jsonBlob, err := json.Marshal(map[string]any{"vector_layers": vectorLayers})
+	if err != nil {
+		return nil, err
+	}
+
+	bounds := "-180.0,-85.0511,180.0,85.0511"
+	if data.HasBounds() {
+		b := data.Bounds
+		bounds = fmt.Sprintf("%.7f,%.7f,%.7f,%.7f", b[0], b[1], b[2], b[3])
+	}
+	return map[string]string{
+		"name":        cfg.Name,
+		"format":      "pbf",
+		"type":        "overlay",
+		"version":     "2",
+		"description": cfg.Name,
+		"attribution": cfg.Attribution,
+		"minzoom":     strconv.Itoa(cfg.MinZoom),
+		"maxzoom":     strconv.Itoa(cfg.MaxZoom),
+		"bounds":      bounds,
+		"json":        string(jsonBlob),
+	}, nil
+}

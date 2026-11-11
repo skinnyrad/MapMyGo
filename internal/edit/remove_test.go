@@ -26,7 +26,11 @@ func roadTile(t *testing.T, classes ...string) []byte {
 		"transportation": {Features: feats},
 		"water":          {Features: []*geojson.Feature{geojson.NewFeature(orb.Point{10, 10})}},
 	})
-	layers[1].Features[0].Properties = geojson.Properties{"class": "lake"}
+	for _, l := range layers {
+		if l.Name == "water" {
+			l.Features[0].Properties = geojson.Properties{"class": "lake"}
+		}
+	}
 	raw, err := mvt.Marshal(layers)
 	if err != nil {
 		t.Fatal(err)

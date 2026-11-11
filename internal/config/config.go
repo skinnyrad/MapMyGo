@@ -33,7 +33,8 @@ type Config struct {
 	MaxZoom       int              `yaml:"max_zoom"`
 	Workers       int              `yaml:"workers"`
 	BatchSize     int              `yaml:"batch_size"`
-	MemoryLimitMB int              `yaml:"memory_limit_mb"`
+	MemoryLimitGB int              `yaml:"memory_limit_gb"`
+	TempDir       string           `yaml:"temp_dir"`
 	Layers        map[string]Layer `yaml:"layers"`
 	Modify        []Rule           `yaml:"modify"`
 }
@@ -41,23 +42,29 @@ type Config struct {
 // Default returns the built-in configuration.
 func Default() Config {
 	return Config{
-		Output:      DefaultOutput,
-		Name:        "MapMyGo",
-		Attribution: "© OpenStreetMap contributors",
-		MinZoom:     0,
-		MaxZoom:     14,
-		Workers:     0,
-		BatchSize:   5000,
+		Output:        DefaultOutput,
+		Name:          "MapMyGo",
+		Attribution:   "© OpenStreetMap contributors",
+		MinZoom:       0,
+		MaxZoom:       14,
+		Workers:       0,
+		MemoryLimitGB: 8,
+		BatchSize:     5000,
 		Layers: map[string]Layer{
-			"transportation": {Enabled: true, MinZoom: 4},
-			"waterway":       {Enabled: true, MinZoom: 8},
-			"building":       {Enabled: true, MinZoom: 13},
-			"place":          {Enabled: true, MinZoom: 2},
-			"boundary":       {Enabled: true, MinZoom: 0},
-			"landuse":        {Enabled: true, MinZoom: 6},
-			"park":           {Enabled: true, MinZoom: 6},
-			"landcover":      {Enabled: true, MinZoom: 6},
-			"water":          {Enabled: true, MinZoom: 0},
+			"transportation":  {Enabled: true, MinZoom: 4},
+			"waterway":        {Enabled: true, MinZoom: 8},
+			"building":        {Enabled: true, MinZoom: 13},
+			"place":           {Enabled: true, MinZoom: 2},
+			"boundary":        {Enabled: true, MinZoom: 0},
+			"landuse":         {Enabled: true, MinZoom: 6},
+			"park":            {Enabled: true, MinZoom: 6},
+			"landcover":       {Enabled: true, MinZoom: 6},
+			"water":           {Enabled: true, MinZoom: 0},
+			"poi":             {Enabled: true, MinZoom: 12},
+			"housenumber":     {Enabled: true, MinZoom: 14},
+			"aeroway":         {Enabled: true, MinZoom: 11},
+			"aerodrome_label": {Enabled: true, MinZoom: 10},
+			"mountain_peak":   {Enabled: true, MinZoom: 8},
 		},
 	}
 }
@@ -99,8 +106,8 @@ func (c Config) Validate() error {
 	if c.Workers < 0 {
 		errs = append(errs, errors.New("workers cannot be negative"))
 	}
-	if c.MemoryLimitMB < 0 {
-		errs = append(errs, errors.New("memory_limit_mb cannot be negative"))
+	if c.MemoryLimitGB < 0 {
+		errs = append(errs, errors.New("memory_limit_gb cannot be negative"))
 	}
 	switch c.OnConflict {
 	case "", "replace", "merge", "skip":

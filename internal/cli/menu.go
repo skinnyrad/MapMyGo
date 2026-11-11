@@ -134,7 +134,7 @@ var (
 		{"1000", 1000}, {"2500", 2500}, {"5000", 5000}, {"10000", 10000}, {"25000", 25000}, {"50000", 50000},
 	}
 	memoryPresets = []preset{
-		{"No limit", 0}, {"1 GB", 1024}, {"2 GB", 2048}, {"4 GB", 4096}, {"8 GB", 8192}, {"16 GB", 16384}, {"32 GB", 32768},
+		{"2 GB", 2}, {"4 GB", 4}, {"6 GB", 6}, {"8 GB (default)", 8}, {"12 GB", 12}, {"16 GB", 16}, {"24 GB", 24}, {"32 GB", 32},
 	}
 )
 
@@ -159,7 +159,7 @@ func fieldFor(cfg *config.Config, name string) (field, bool) {
 	case "on_conflict":
 		return choiceField("When a tile already exists", &cfg.OnConflict, conflictChoices), true
 	case "memory_limit":
-		return presetField("Memory limit for node index", &cfg.MemoryLimitMB, memoryPresets), true
+		return presetField("Memory limit", &cfg.MemoryLimitGB, memoryPresets), true
 	case "layers":
 		return field{
 			label: "Layers",
