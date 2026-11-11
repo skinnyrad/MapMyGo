@@ -87,7 +87,7 @@ func (r *Renderer) Render(tile []byte, z int, sub Subtile) ([]byte, error) {
 		case "fill":
 			dc.SetColor(c)
 			for _, f := range layer.Features {
-				gt := geomType(f.Geometry)
+				gt := GeomType(f.Geometry)
 				if gt != "Polygon" || !matches(l, f, gt, zoom) {
 					continue
 				}
@@ -101,7 +101,7 @@ func (r *Renderer) Render(tile []byte, z int, sub Subtile) ([]byte, error) {
 			dc.SetLineCap(lineCap(l.LineCap))
 			dc.SetLineJoin(lineJoin(l.LineJoin))
 			for _, f := range layer.Features {
-				gt := geomType(f.Geometry)
+				gt := GeomType(f.Geometry)
 				if gt != "LineString" || !matches(l, f, gt, zoom) {
 					continue
 				}
@@ -138,7 +138,8 @@ func paintColor(p style.Paint) color.NRGBA {
 	return c
 }
 
-func geomType(g orb.Geometry) string {
+// GeomType returns the Mapbox geometry type name ("Point", "LineString", or "Polygon").
+func GeomType(g orb.Geometry) string {
 	switch g.(type) {
 	case orb.Point, orb.MultiPoint:
 		return "Point"

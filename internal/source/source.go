@@ -97,23 +97,36 @@ type TileSource interface {
 	Close() error
 }
 
-func Open(path string) (TileSource, error) {
+// Kind reports the tile container type of path: "mbtiles" or "pmtiles".
+// It reads the file header, not the extension.
+func Kind(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
+	defer f.Close()
 	head := make([]byte, 16)
 	n, _ := io.ReadFull(f, head)
-	f.Close()
 	head = head[:n]
 
 	switch {
 	case bytes.HasPrefix(head, sqliteMagic):
-		return openMBTiles(path)
+		return "mbtiles", nil
 	case bytes.HasPrefix(head, pmtilesMagic):
-		return openPMTiles(path)
+		return "pmtiles", nil
 	}
-	return nil, fmt.Errorf("%s: not an MBTiles or PMTiles file", path)
+	return "", fmt.Errorf("%s: not an MBTiles or PMTiles file", path)
+}
+
+func Open(path string) (TileSource, error) {
+	kind, err := Kind(path)
+	if err != nil {
+		return nil, err
+	}
+	if kind == "mbtiles" {
+		return openMBTiles(path)
+	}
+	return openPMTiles(path)
 }
 
 func parseBounds(s string) ([4]float64, error) {

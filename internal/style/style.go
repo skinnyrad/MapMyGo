@@ -174,7 +174,7 @@ func compileLayer(rl rawLayer) (*Layer, error) {
 		}
 	}
 
-	filter, err := compileFilter(rl.Filter)
+	filter, err := CompileFilter(rl.Filter)
 	if err != nil {
 		return nil, fmt.Errorf("filter: %w", err)
 	}

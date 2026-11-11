@@ -11,7 +11,7 @@ type predicate func(Feature) bool
 
 // compileFilter compiles a Mapbox filter, in either the legacy array form
 // (["==", "class", "park"]) or the expression form (["==", ["get", "class"], "park"]).
-func compileFilter(raw json.RawMessage) (func(Feature) bool, error) {
+func CompileFilter(raw json.RawMessage) (func(Feature) bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return nil, nil
