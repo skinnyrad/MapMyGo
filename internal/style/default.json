@@ -1,0 +1,124 @@
+{
+  "version": 8,
+  "name": "MapMyGo default",
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": { "background-color": "#f2efe9" }
+    },
+    {
+      "id": "landcover-wood",
+      "type": "fill",
+      "source-layer": "landcover",
+      "filter": ["==", "class", "wood"],
+      "paint": { "fill-color": "#c5dfb8" }
+    },
+    {
+      "id": "landcover-grass",
+      "type": "fill",
+      "source-layer": "landcover",
+      "filter": ["in", "class", "grass", "farmland", "wetland", "scrub"],
+      "paint": { "fill-color": "#dcebd0" }
+    },
+    {
+      "id": "landuse-residential",
+      "type": "fill",
+      "source-layer": "landuse",
+      "filter": ["==", "class", "residential"],
+      "paint": { "fill-color": "#e9e5dd" }
+    },
+    {
+      "id": "park",
+      "type": "fill",
+      "source-layer": "park",
+      "paint": { "fill-color": "#cfe8bf" }
+    },
+    {
+      "id": "water",
+      "type": "fill",
+      "source-layer": "water",
+      "paint": { "fill-color": "#aad3df" }
+    },
+    {
+      "id": "waterway",
+      "type": "line",
+      "source-layer": "waterway",
+      "paint": {
+        "line-color": "#aad3df",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 8, 0.5, 14, 2.5]
+      }
+    },
+    {
+      "id": "building",
+      "type": "fill",
+      "source-layer": "building",
+      "minzoom": 13,
+      "paint": { "fill-color": "#dcd6cc" }
+    },
+    {
+      "id": "road-minor",
+      "type": "line",
+      "source-layer": "transportation",
+      "filter": ["in", "class", "minor", "service", "track", "path"],
+      "layout": { "line-cap": "round", "line-join": "round" },
+      "paint": {
+        "line-color": "#ffffff",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 0.5, 16, 6]
+      }
+    },
+    {
+      "id": "road-tertiary",
+      "type": "line",
+      "source-layer": "transportation",
+      "filter": ["in", "class", "tertiary", "secondary"],
+      "layout": { "line-cap": "round", "line-join": "round" },
+      "paint": {
+        "line-color": "#fdf1c2",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 9, 0.5, 14, 4, 16, 9]
+      }
+    },
+    {
+      "id": "road-primary",
+      "type": "line",
+      "source-layer": "transportation",
+      "filter": ["in", "class", "primary", "trunk"],
+      "layout": { "line-cap": "round", "line-join": "round" },
+      "paint": {
+        "line-color": "#fcd6a4",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 6, 0.5, 12, 3, 16, 10]
+      }
+    },
+    {
+      "id": "road-motorway",
+      "type": "line",
+      "source-layer": "transportation",
+      "filter": ["==", "class", "motorway"],
+      "layout": { "line-cap": "round", "line-join": "round" },
+      "paint": {
+        "line-color": "#e990a0",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 5, 0.8, 10, 2.5, 16, 12]
+      }
+    },
+    {
+      "id": "rail",
+      "type": "line",
+      "source-layer": "transportation",
+      "filter": ["==", "class", "rail"],
+      "paint": {
+        "line-color": "#8a8a8a",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.5, 16, 2]
+      }
+    },
+    {
+      "id": "boundary-country",
+      "type": "line",
+      "source-layer": "boundary",
+      "filter": ["<=", "admin_level", 4],
+      "paint": {
+        "line-color": "#9e9cab",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 3, 0.5, 10, 1.5]
+      }
+    }
+  ]
+}

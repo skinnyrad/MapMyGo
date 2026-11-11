@@ -1,0 +1,46 @@
+# Map data
+*.osm
+*.osm.pbf
+*.osm.bz2
+*.pbf
+*.o5m
+*.mbtiles
+*.mbtiles-journal
+*.mbtiles-wal
+*.mbtiles-shm
+*.pmtiles
+*.shp
+*.dbf
+*.shx
+*.geojson
+*.mbtiles.gz
+*.pmtiles.gz
+*.tif
+*.tiff
+tiles/
+data/
+
+# Build output
+/mapmygo
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go
+*.test
+*.out
+*.prof
+coverage.out
+go.work
+go.work.sum
+vendor/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
