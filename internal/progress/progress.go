@@ -21,6 +21,7 @@ type Stage struct {
 	total atomic.Int64
 	done  atomic.Int64
 	start time.Time
+	cpu0  time.Duration // process CPU time when the stage began
 	out   io.Writer
 	stop  chan struct{}
 	wg    sync.WaitGroup
@@ -30,7 +31,11 @@ type Stage struct {
 // Start begins a stage and prints its heading. total is the number of units
 // expected, or 0 when unknown.
 func Start(name, unit string, total int64) *Stage {
-	s := &Stage{name: name, unit: unit, start: time.Now(), out: os.Stderr, stop: make(chan struct{})}
+	return startTo(os.Stderr, name, unit, total)
+}
+
+func startTo(out io.Writer, name, unit string, total int64) *Stage {
+	s := &Stage{name: name, unit: unit, start: time.Now(), cpu0: CPUTime(), out: out, stop: make(chan struct{})}
 	s.total.Store(total)
 	if total > 0 {
 		fmt.Fprintf(s.out, "==> %s (%s %s)\n", name, humanCount(total), unit)
@@ -68,11 +73,12 @@ func (s *Stage) Finish() {
 		close(s.stop)
 		s.wg.Wait()
 		done := s.done.Load()
-		elapsed := time.Since(s.start).Round(time.Millisecond)
+		wall := time.Since(s.start)
+		elapsed := wall.Round(time.Millisecond)
 		if total := s.total.Load(); total > 0 {
 			done = max(done, total)
 		}
-		fmt.Fprintf(s.out, "    done: %s %s in %s\n", humanCount(done), s.unit, elapsed)
+		fmt.Fprintf(s.out, "    done: %s %s in %s%s\n", humanCount(done), s.unit, elapsed, Cores(CPUTime()-s.cpu0, wall))
 	})
 }
 
@@ -144,4 +150,15 @@ func (r *Reader) Read(p []byte) (int, error) {
 	n, err := r.R.Read(p)
 	r.Stage.Add(int64(n))
 	return n, err
+}
+
+// Cores formats how many processor cores were busy on average: the CPU time used
+// divided by the wall time it took. It returns "" when the figure is unknown or
+// the interval is too short to mean anything. A stage that should use every core
+// shows a figure near the core count; one that leaves cores idle shows less.
+func Cores(cpu, wall time.Duration) string {
+	if cpu <= 0 || wall < 500*time.Millisecond {
+		return ""
+	}
+	return fmt.Sprintf(" (avg %.1f cores busy)", cpu.Seconds()/wall.Seconds())
 }

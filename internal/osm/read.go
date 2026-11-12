@@ -82,6 +82,11 @@ type Data struct {
 	sweepNodes int
 	inline     bool // whether ways were resolved while they were read
 
+	// Reorder runs when the references are bigger than reorderMin bytes, in
+	// reorderParts partitions (0 chooses the number from the size).
+	reorderMin   int64
+	reorderParts int
+
 	memberIDs []int64 // sorted, unique: ways used by a multipolygon
 	rels      []relRec
 	ways      []wayRec

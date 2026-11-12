@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/klauspost/compress/gzip"
 	"github.com/paulmach/orb"
@@ -62,6 +63,13 @@ type Options struct {
 	// StartStage is called once with the total work (feature-tile pairs) so the
 	// caller can start a progress stage. It may be nil.
 	StartStage func(total int64) *progress.Stage
+	// Report, when set, receives a short account of how well the jobs were
+	// balanced over the workers once the stage is done.
+	Report io.Writer
+	// SplitLimit is the job size, as features times zooms, above which a job is
+	// split into smaller ones. Zero chooses it from the amount of work and the
+	// number of workers. Tests set it to force splitting.
+	SplitLimit int
 }
 
 // Tile is one encoded, gzip-compressed vector tile.
@@ -74,11 +82,6 @@ type Tile struct {
 type Stats struct {
 	Pairs int64
 	Tiles int64
-}
-
-type pair struct {
-	key uint64 // tile x in the high 32 bits, tile y in the low 32 bits
-	idx uint32
 }
 
 // Generate encodes every tile for the source and calls emit once per tile.
@@ -123,29 +126,7 @@ func Generate(src Source, opts Options, emit func(Tile) error) (Stats, error) {
 		}
 	}
 
-	// A job is one zoom of the root list, or all zooms from the bucket zoom up
-	// for one bucket. The biggest jobs go first so none is left running alone at the end.
-	type work struct {
-		root     bool
-		zlo, zhi int
-		bx, by   int
-		list     []uint32
-	}
-	var jobs []work
-	if len(rootList) > 0 {
-		for z := max(opts.MinZoom, 0); z <= rootMax; z++ {
-			jobs = append(jobs, work{root: true, zlo: z, zhi: z, list: rootList})
-		}
-	}
-	for bx := 0; bx < side; bx++ {
-		for by := 0; by < side; by++ {
-			if l := buckets[bx*side+by]; len(l) > 0 && opts.MaxZoom >= max(opts.MinZoom, bz) {
-				jobs = append(jobs, work{zlo: max(opts.MinZoom, bz), zhi: opts.MaxZoom, bx: bx, by: by, list: l})
-			}
-		}
-	}
-	cost := func(w work) int { return len(w.list) << (w.zhi - w.zlo) }
-	slices.SortStableFunc(jobs, func(a, b work) int { return cost(b) - cost(a) })
+	jobs := planJobs(src, opts, rootList, buckets, bz, rootMax)
 
 	var stage *progress.Stage
 	if opts.StartStage != nil {
@@ -153,18 +134,31 @@ func Generate(src Source, opts Options, emit func(Tile) error) (Stats, error) {
 	}
 	var stats Stats
 	var pairTotal atomic.Int64
+	stageStart := time.Now()
+	workers := make([]*worker, opts.Workers)
+	for i := range workers {
+		workers[i] = &worker{enc: newEncoder(), comp: newCompressor()}
+	}
 
 	results := make(chan []Tile, opts.Workers*2)
 	errCh := make(chan error, 1)
 	jobCh := make(chan work)
 	var wg sync.WaitGroup
-	for w := 0; w < opts.Workers; w++ {
+	for _, w := range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			w := &worker{enc: newEncoder(), comp: newCompressor()}
 			for j := range jobCh {
-				tiles, pairs, err := runJob(w, src, opts, j.list, j.zlo, j.zhi, bz, j.bx, j.by, j.root)
+				began := time.Now()
+				tiles, pairs, err := runJob(w, src, opts, j)
+				w.jobs = append(w.jobs, jobRecord{
+					desc:     j.desc,
+					start:    began.Sub(stageStart),
+					dur:      time.Since(began),
+					features: len(j.list),
+					pairs:    pairs,
+					tiles:    len(tiles),
+				})
 				pairTotal.Add(pairs)
 				if stage != nil {
 					stage.Add(1)
@@ -214,6 +208,13 @@ func Generate(src Source, opts Options, emit func(Tile) error) (Stats, error) {
 	if stage != nil {
 		stage.Finish()
 	}
+	if opts.Report != nil {
+		var recs []jobRecord
+		for _, w := range workers {
+			recs = append(recs, w.jobs...)
+		}
+		summarizeJobs(recs, opts.Workers, time.Since(stageStart)).report(opts.Report)
+	}
 	return stats, nil
 }
 
@@ -221,99 +222,42 @@ func Generate(src Source, opts Options, emit func(Tile) error) (Stats, error) {
 type worker struct {
 	enc  *encoder
 	comp *compressor
+	jobs []jobRecord // what this worker has finished, for the balance report
 }
 
 type errString string
 
 func (e errString) Error() string { return string(e) }
 
-// runJob encodes the tiles for one bucket (zooms zlo to zhi), or for one root
-// zoom. It also returns the number of feature-tile pairs it processed.
-func runJob(w *worker, src Source, opts Options, list []uint32, zlo, zhi, bz, bx, by int, root bool) ([]Tile, int64, error) {
+// runJob encodes the tiles of one job. It also returns the number of
+// feature-tile pairs it processed.
+func runJob(w *worker, src Source, opts Options, j work) ([]Tile, int64, error) {
 	var out []Tile
 	var total int64
 	enc, comp := w.enc, w.comp
-	src = newGeomCache(src, bz, bx, by, root)
-	for z := zlo; z <= zhi; z++ {
-		pairs := buildPairs(src, z, list, bz, bx, by, root, opts.KindMinZoom)
-		total += int64(len(pairs))
-		slices.SortFunc(pairs, func(a, b pair) int {
-			switch {
-			case a.key != b.key:
-				if a.key < b.key {
-					return -1
-				}
-				return 1
-			case a.idx != b.idx: // a fixed feature order makes the output reproducible
-				if a.idx < b.idx {
-					return -1
-				}
-				return 1
+	src = newGeomCache(src, j.clip)
+	for z := j.zlo; z <= j.zhi; z++ {
+		g := groupTiles(src, z, j.list, j.tilesAt(z), opts.KindMinZoom)
+		total += int64(len(g.ids))
+		h := g.r.height()
+		for t := 0; t+1 < len(g.start); t++ {
+			lo, hi := g.start[t], g.start[t+1]
+			if lo == hi {
+				continue
 			}
-			return 0
-		})
-		idx := make([]uint32, 0, 64)
-		for i := 0; i < len(pairs); {
-			k := pairs[i].key
-			j := i
-			idx = idx[:0]
-			for j < len(pairs) && pairs[j].key == k {
-				idx = append(idx, pairs[j].idx)
-				j++
+			x, y := g.r.x0+t/h, g.r.y0+t%h
+			raw := enc.encode(src, z, x, y, g.ids[lo:hi])
+			if raw == nil {
+				continue
 			}
-			var data []byte
-			if raw := enc.encode(src, z, int(k>>32), int(k&0xffffffff), idx); raw != nil {
-				var err error
-				if data, err = comp.compress(raw); err != nil {
-					return nil, total, err
-				}
+			data, err := comp.compress(raw)
+			if err != nil {
+				return nil, total, err
 			}
-			if data != nil {
-				out = append(out, Tile{Z: z, X: int(k >> 32), Y: int(k & 0xffffffff), Data: data})
-			}
-			i = j
+			out = append(out, Tile{Z: z, X: x, Y: y, Data: data})
 		}
 	}
 	return out, total, nil
-}
-
-// buildPairs lists every (tile, feature) pair at zoom z inside the bucket.
-func buildPairs(src Source, z int, list []uint32, bz, bx, by int, root bool, kindMin []int) []pair {
-	scale := math.Ldexp(1, z)
-	x0, x1, y0, y1 := 0, int(scale)-1, 0, int(scale)-1
-	if !root {
-		sub := z - bz
-		x0, x1 = bx<<sub, ((bx+1)<<sub)-1
-		y0, y1 = by<<sub, ((by+1)<<sub)-1
-	}
-	// Count first so the slice is allocated once, at its final size.
-	n := 0
-	for _, i := range list {
-		if kindMin[src.Kind(int(i))] > z {
-			continue
-		}
-		tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, int(scale)-1)
-		tx0, tx1 = max(tx0, x0), min(tx1, x1)
-		ty0, ty1 = max(ty0, y0), min(ty1, y1)
-		if tx1 >= tx0 && ty1 >= ty0 {
-			n += (tx1 - tx0 + 1) * (ty1 - ty0 + 1)
-		}
-	}
-	pairs := make([]pair, 0, n)
-	for _, i := range list {
-		if kindMin[src.Kind(int(i))] > z {
-			continue
-		}
-		tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, int(scale)-1)
-		tx0, tx1 = max(tx0, x0), min(tx1, x1)
-		ty0, ty1 = max(ty0, y0), min(ty1, y1)
-		for x := tx0; x <= tx1; x++ {
-			for y := ty0; y <= ty1; y++ {
-				pairs = append(pairs, pair{key: uint64(x)<<32 | uint64(y), idx: i})
-			}
-		}
-	}
-	return pairs
 }
 
 // tileRange returns the tile index range at zoom z that a box touches, clamped to [0, maxIdx].
@@ -414,18 +358,14 @@ type geomCache struct {
 	ends       []int
 }
 
-// newGeomCache returns the cache for one job. Root jobs cover whole zoom levels
-// rather than one bucket, so they only cache.
-func newGeomCache(src Source, bz, bx, by int, root bool) *geomCache {
+// newGeomCache returns the cache for one job. clip is the rectangle to clip large
+// features to once, or nil for a job (a whole zoom level of the region) that
+// only caches.
+func newGeomCache(src Source, clip *orb.Bound) *geomCache {
 	c := &geomCache{Source: src, geoms: map[int]orb.Geometry{}}
-	if !root {
-		size := math.Ldexp(1, -bz)
-		pad := size / 16 // a tile's buffer is at most 1/32 of the bucket
+	if clip != nil {
 		c.clip = true
-		c.box = orb.Bound{
-			Min: orb.Point{float64(bx)*size - pad, float64(by)*size - pad},
-			Max: orb.Point{float64(bx+1)*size + pad, float64(by+1)*size + pad},
-		}
+		c.box = *clip
 	}
 	return c
 }

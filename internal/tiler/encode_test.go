@@ -339,7 +339,7 @@ func TestPreclippedTilesMatchDirectTiles(t *testing.T) {
 				bx, by := tx>>(z-bz), ty>>(z-bz)
 				c := caches[[2]int{bx, by}]
 				if c == nil {
-					c = newGeomCache(src, bz, bx, by, false)
+					c = newGeomCache(src, bucketClip(bz, bx, by))
 					caches[[2]int{bx, by}] = c
 				}
 				want := summaries(t, enc.encode(src, z, tx, ty, idx))

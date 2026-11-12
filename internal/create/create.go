@@ -131,6 +131,11 @@ func Run(opts Options) error {
 	if err := data.ReleaseNodes(); err != nil {
 		return err
 	}
+	// Drawing reads each way's references from wherever they are in the file. When
+	// the file is too big for memory, put them in location order first.
+	if err := data.Reorder(progress.Start); err != nil {
+		return err
+	}
 
 	for _, p := range oceans {
 		st := progress.Start("ocean polygons: "+p, "shapes", 0)
@@ -180,6 +185,7 @@ func Run(opts Options) error {
 		StartStage: func(total int64) *progress.Stage {
 			return progress.Start("writing tiles", "jobs", total)
 		},
+		Report: os.Stderr,
 	}, func(t tiler.Tile) error {
 		batch = append(batch, mbtiles.Tile{Z: t.Z, X: t.X, Y: t.Y, Data: t.Data})
 		if len(batch) >= cfg.BatchSize {
@@ -213,7 +219,7 @@ func Run(opts Options) error {
 		return err
 	}
 	st.Finish()
-	fmt.Fprintf(os.Stderr, "done: %s in %s\n", cfg.Output, time.Since(start).Round(time.Second))
+	fmt.Fprintf(os.Stderr, "done: %s in %s%s\n", cfg.Output, time.Since(start).Round(time.Second), progress.Cores(progress.CPUTime(), time.Since(start)))
 	return nil
 }
 

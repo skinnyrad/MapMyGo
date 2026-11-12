@@ -7,6 +7,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/paulmach/orb"
@@ -254,22 +256,32 @@ func writePBF(t *testing.T, name string, blocks ...*tblock) string {
 }
 
 // sweepMode makes readAll resolve node ids by sweeping the node files in tiny
-// chunks, instead of looking them up while the ways are read.
-var sweepMode bool
+// chunks, instead of looking them up while the ways are read. reorderMode makes
+// it put the references in location order afterwards, in tiny partitions.
+var (
+	sweepMode   bool
+	reorderMode bool
+	testParts   = 3 // partitions readAll uses when it reorders
+)
 
-// eachMode runs a test once with ways resolved as they are read and once with
-// them resolved by sweeping.
+// eachMode runs a test with ways resolved as they are read and by sweeping, each
+// with and without the references being put in location order.
 func eachMode(t *testing.T, fn func(*testing.T)) {
 	for _, sweep := range []bool{false, true} {
-		name := "inline"
-		if sweep {
-			name = "sweep"
+		for _, reorder := range []bool{false, true} {
+			name := "inline"
+			if sweep {
+				name = "sweep"
+			}
+			if reorder {
+				name += "+reorder"
+			}
+			t.Run(name, func(t *testing.T) {
+				sweepMode, reorderMode = sweep, reorder
+				defer func() { sweepMode, reorderMode = false, false }()
+				fn(t)
+			})
 		}
-		t.Run(name, func(t *testing.T) {
-			sweepMode = sweep
-			defer func() { sweepMode = false }()
-			fn(t)
-		})
 	}
 }
 
@@ -285,6 +297,10 @@ func readAll(t *testing.T, paths ...string) *Data {
 	if sweepMode {
 		d.nodeCache = 0 // nothing fits: always sweep
 		d.sweepNodes = 3
+	}
+	if reorderMode {
+		d.reorderMin = -1 // always reorder
+		d.reorderParts = testParts
 	}
 	for _, pass := range []func(*Data, string, *progress.Stage) error{
 		(*Data).ReadRelations, (*Data).ReadNodes, (*Data).ReadWays,
@@ -307,6 +323,9 @@ func readAll(t *testing.T, paths ...string) *Data {
 		t.Fatalf("inline = %v in sweep mode %v", d.inline, sweepMode)
 	}
 	if err := d.ReleaseNodes(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Reorder(progress.Start); err != nil {
 		t.Fatal(err)
 	}
 	return d
@@ -485,7 +504,7 @@ func testReadManyBlocksInOrder(t *testing.T) {
 		if w.ID != ws[k].id {
 			t.Fatalf("way %d has id %d, want %d: the merge reordered blocks", k, w.ID, ws[k].id)
 		}
-		if w.RefStart != uint64(k*2) {
+		if !reorderMode && w.RefStart != uint64(k*2) { // reordering moves the references on purpose
 			t.Fatalf("way %d RefStart = %d, want %d", k, w.RefStart, k*2)
 		}
 	}
@@ -627,5 +646,174 @@ func TestSweepWithSmallBlocks(t *testing.T) {
 			testReadSampleFile(t)
 			testWaysUseNodesFromAnotherFile(t)
 		})
+	}
+}
+
+func TestMortonKey(t *testing.T) {
+	const c = 1 << mortonZoom
+	// A box whose centre is in cell (x, y) of the zoom 14 grid.
+	at := func(x, y int) uint32 {
+		fx, fy := (float32(x)+0.5)/c, (float32(y)+0.5)/c
+		return mortonKey([4]float32{fx, fy, fx, fy})
+	}
+	for _, tc := range []struct {
+		x, y int
+		want uint32
+	}{{0, 0, 0}, {1, 0, 1}, {0, 1, 2}, {1, 1, 3}, {2, 0, 4}, {3, 3, 15}, {c - 1, c - 1, 1<<28 - 1}} {
+		if got := at(tc.x, tc.y); got != tc.want {
+			t.Errorf("key of cell (%d,%d) = %d, want %d", tc.x, tc.y, got, tc.want)
+		}
+	}
+	// Outside the world is clamped, not wrapped.
+	if got := mortonKey([4]float32{-1, -1, -1, -1}); got != 0 {
+		t.Errorf("key below the world = %d, want 0", got)
+	}
+	if got := mortonKey([4]float32{2, 2, 2, 2}); got != 1<<28-1 {
+		t.Errorf("key above the world = %d", got)
+	}
+	// Every cell of a coarser tile is contiguous: all the zoom 14 cells inside
+	// one zoom 12 tile share their key's high bits.
+	base := at(40, 80) >> 4
+	for x := 40; x < 44; x++ {
+		for y := 80; y < 84; y++ {
+			if at(x, y)>>4 != base {
+				t.Fatalf("cell (%d,%d) is outside the key range of its zoom 12 tile", x, y)
+			}
+		}
+	}
+}
+
+func TestReorderGroupsWaysByLocation(t *testing.T) {
+	// Ways alternate between two far apart places in id order, so before the
+	// reorder neighbours in the file are from different places. Afterwards each
+	// place is one contiguous run.
+	var ns []tnode
+	var ws []tway
+	for i := int64(0); i < 40; i++ {
+		lon := int32(-870000000)
+		if i%2 == 1 {
+			lon = -1000000000 // about 13 degrees west
+		}
+		a, b := 2*i+1, 2*i+2
+		ns = append(ns,
+			tnode{a, int32(300000000 + i*1000), lon + int32(i*1000), nil},
+			tnode{b, int32(300000000 + i*1000), lon + int32(i*1000) + 500, nil})
+		ws = append(ws, tway{id: 1000 + i, tags: map[string]string{"highway": "residential"}, refs: []int64{a, b}})
+	}
+	path := writePBF(t, "two.osm.pbf", newBlock().nodes(ns).ways(ws))
+
+	// One partition, so the order inside it is the whole job: with several, the
+	// two places might simply be dealt to different partitions.
+	testParts = 1
+	defer func() { testParts = 3 }()
+	for _, reorder := range []bool{false, true} {
+		sweepMode, reorderMode = false, reorder
+		d := readAll(t, path)
+		sweepMode, reorderMode = false, false
+
+		type placed struct {
+			start uint64
+			west  bool
+		}
+		var all []placed
+		for i, w := range d.ways {
+			line := d.Geom(i).(orb.LineString)
+			all = append(all, placed{w.RefStart, line[0][0] < 0.25}) // x below 0.25 is west of about -90
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].start < all[j].start })
+		switches := 0
+		for i := 1; i < len(all); i++ {
+			if all[i].west != all[i-1].west {
+				switches++
+			}
+		}
+		if reorder && switches != 1 {
+			t.Errorf("after reorder the file switches place %d times, want 1", switches)
+		}
+		if !reorder && switches < 10 {
+			t.Errorf("without reorder the file switches place only %d times; the test data is not interleaved", switches)
+		}
+	}
+}
+
+func TestReorderIsSkippedForSmallReferences(t *testing.T) {
+	d := readAll(t, sampleFile(t)) // default budget: the references are far below the threshold
+	var starts []uint64
+	for _, w := range d.ways {
+		starts = append(starts, w.RefStart)
+	}
+	if !sort.SliceIsSorted(starts, func(i, j int) bool { return starts[i] < starts[j] }) {
+		t.Errorf("small references were reordered: starts %v", starts)
+	}
+}
+
+func TestReorderWithManyChunksAndPartitions(t *testing.T) {
+	old, oldW := reorderChunk, reorderWriteBuf
+	defer func() { reorderChunk, reorderWriteBuf = old, oldW }()
+	reorderChunk, reorderWriteBuf = 7, 64 // many chunks, and writes smaller than a partition
+	for _, parts := range []int{1, 2, 5, 17} {
+		sweepMode, reorderMode = false, true
+		func() {
+			defer func() { sweepMode, reorderMode = false, false }()
+			var ns []tnode
+			var ws []tway
+			for i := int64(0); i < 300; i++ {
+				ns = append(ns, tnode{i + 1, int32(300000000 + (i*7919)%100000*100), int32(-870000000 + (i*104729)%100000*100), nil})
+			}
+			for i := int64(1); i < 300; i++ {
+				ws = append(ws, tway{id: 5000 + i, tags: map[string]string{"highway": "residential"}, refs: []int64{i, i + 1, 1 + (i*13)%299}})
+			}
+			path := writePBF(t, "chunks.osm.pbf", newBlock().nodes(ns).ways(ws))
+			// The reference answer: the same file, not reordered.
+			sweepMode, reorderMode = false, false
+			want := readAll(t, path)
+			sweepMode, reorderMode = false, true
+			d, err := NewData(t.TempDir(), 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			d.SetMemoryBudget(1 << 30)
+			d.reorderMin, d.reorderParts = -1, parts
+			st := progress.Start("t", "b", 0)
+			for _, pass := range []func(*Data, string, *progress.Stage) error{(*Data).ReadRelations, (*Data).ReadNodes, (*Data).ReadWays} {
+				if err := pass(d, path, st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st.Finish()
+			if err := d.Finalize(); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Resolve(progress.Start); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.ReleaseNodes(); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Reorder(progress.Start); err != nil {
+				t.Fatal(err)
+			}
+			if len(d.ways) != len(want.ways) {
+				t.Fatalf("parts %d: %d ways, want %d", parts, len(d.ways), len(want.ways))
+			}
+			for i := range want.ways {
+				a, b := want.Geom(i), d.Geom(i)
+				if !reflect.DeepEqual(a, b) {
+					t.Fatalf("parts %d: way %d geometry changed:\n%v\n%v", parts, i, a, b)
+				}
+				if want.ways[i].Box != d.ways[i].Box || want.ways[i].Kind != d.ways[i].Kind {
+					t.Fatalf("parts %d: way %d metadata changed", parts, i)
+				}
+			}
+			// Every reference is used exactly once: the new file is the same size.
+			var slots uint64
+			for _, w := range d.ways {
+				slots += uint64(w.RefCount)
+			}
+			if int64(len(d.refMap)) != int64(slots)*8 {
+				t.Errorf("parts %d: file is %d bytes, want %d", parts, len(d.refMap), slots*8)
+			}
+		}()
 	}
 }

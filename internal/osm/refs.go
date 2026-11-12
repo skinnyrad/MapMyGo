@@ -79,10 +79,12 @@ func (d *Data) slot(i uint64) uint64 {
 // SetMemoryBudget tells the reader how much memory it may use for node data. A
 // node file that fits in half the budget is looked up directly while ways are
 // read; a larger one is joined with the references in chunks of an eighth of the
-// budget.
+// budget. References bigger than a quarter of the budget are put in location
+// order before drawing (see reorder.go), since the page cache cannot hold them.
 func (d *Data) SetMemoryBudget(bytes int64) {
 	d.nodeCache = bytes / 2
 	d.sweepNodes = int(max(bytes/8/nodeRecSize, 1<<20))
+	d.reorderMin = bytes / 4
 }
 
 // Resolve finishes the way references: it looks up any node ids that were not
