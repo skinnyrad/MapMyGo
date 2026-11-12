@@ -13,21 +13,13 @@ package osm
 
 import (
 	"cmp"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
-	"math"
-	"os"
 	"slices"
 	"sort"
 
 	"github.com/edsrzf/mmap-go"
 	"github.com/paulmach/orb"
-	"github.com/qedus/osmpbf"
 
-	"mapmygo/internal/classify"
-	"mapmygo/internal/feature"
 	"mapmygo/internal/progress"
 )
 
@@ -44,7 +36,8 @@ type wayRec struct {
 	Kind     uint8
 	Attr     uint8
 	Area     bool
-	Box      [4]float32 // world coordinates: minX, minY, maxX, maxY
+	Member   bool       // a multipolygon relation uses the way
+	Box      [4]float32 // world coordinates: minX, minY, maxX, maxY; set by Resolve
 }
 
 type relRec struct {
@@ -79,15 +72,21 @@ type Data struct {
 	Dir     string // directory for temporary files
 	Workers int
 
-	nodes   nodeSet
-	inputs  int
-	failure error
+	nodes  nodeSet
+	inputs int
+
+	// Memory for node data, from SetMemoryBudget: the largest node file that is
+	// looked up directly while ways are read, and the nodes per chunk when it is
+	// swept instead.
+	nodeCache  int64
+	sweepNodes int
+	inline     bool // whether ways were resolved while they were read
 
 	memberIDs []int64 // sorted, unique: ways used by a multipolygon
 	rels      []relRec
 	ways      []wayRec
 	refs      *int64Writer // raw node references, 8 bytes each
-	refMap    mmap.MMap    // the reference file, mapped read-write after Finalize
+	refMap    mmap.MMap    // the reference file, mapped read-only by Resolve
 	mem       []memFeature
 	points    []pointFeature
 	nameBytes []byte
@@ -122,76 +121,98 @@ func (d *Data) HasBounds() bool {
 }
 
 // ReadRelations is the first pass over one file. It records multipolygon
-// relations and the ways they use.
+// relations and the ways they use. Only the relation blocks are read.
 func (d *Data) ReadRelations(path string, st *progress.Stage) error {
-	return d.readFile(path, st, func(v any) {
-		rel, ok := v.(*osmpbf.Relation)
-		if !ok {
-			return
-		}
-		if t := rel.Tags["type"]; t != "multipolygon" && t != "boundary" {
-			return
-		}
-		m, ok := classify.Classify(rel.Tags, classify.Area)
-		if !ok {
-			return
-		}
-		r := relRec{ID: rel.ID, Version: rel.Info.Version, Kind: m.Kind, Attr: m.Attr}
-		for _, mem := range rel.Members {
-			if mem.Type != osmpbf.WayType {
-				continue
+	p, err := openPBF(path)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	_, _, rels, err := p.spans()
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	setWork(p, st, rels)
+	err = blockPipeline(p, rels, d.workers(), st,
+		func() func(*primBlock) (*relBlock, error) {
+			sc := newScratch()
+			return sc.decodeRelations
+		},
+		func(rb *relBlock) error {
+			for _, r := range rb.rels {
+				d.memberIDs = append(d.memberIDs, r.Outer...)
+				d.memberIDs = append(d.memberIDs, r.Inner...)
 			}
-			switch mem.Role {
-			case "outer":
-				r.Outer = append(r.Outer, mem.ID)
-			case "inner":
-				r.Inner = append(r.Inner, mem.ID)
-			default:
-				continue
-			}
-			d.memberIDs = append(d.memberIDs, mem.ID)
-		}
-		if len(r.Outer) > 0 {
-			d.rels = append(d.rels, r)
-		}
-	})
+			d.rels = append(d.rels, rb.rels...)
+			return nil
+		})
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
 }
 
-// ReadElements is the second pass over one file. It writes nodes to a node
-// file, records place points, and keeps the ways that are classified or used
-// by a multipolygon. ReadRelations must have run on every input first.
-func (d *Data) ReadElements(path string, st *progress.Stage) error {
-	if !slices.IsSorted(d.memberIDs) {
-		slices.Sort(d.memberIDs)
-		d.memberIDs = slices.Compact(d.memberIDs)
+// setWork sets the total of a pass's progress stage to the bytes of the blocks
+// in the given spans, the only ones the pass reads.
+func setWork(p *pbfFile, st *progress.Stage, spans ...span) {
+	var n int64
+	for _, sp := range spans {
+		for i := sp.lo; i < sp.hi && i < len(p.blocks); i++ {
+			n += int64(p.blocks[i].size)
+		}
 	}
+	st.SetTotal(n)
+}
+
+// ReadNodes is the second pass over one file. It writes the nodes to a node
+// file and records place points. Every input's nodes must be read before any
+// input's ways, because a way may use nodes from another file.
+func (d *Data) ReadNodes(path string, st *progress.Stage) error {
+	p, err := openPBF(path)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	nodes, _, _, err := p.spans()
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	setWork(p, st, nodes)
+
 	nw, err := newNodeWriter(tempPath(d.Dir, fmt.Sprintf("nodes-%d.bin", d.inputs)))
 	if err != nil {
 		return err
 	}
 	d.inputs++
 
-	err = d.readFile(path, st, func(v any) {
-		switch e := v.(type) {
-		case *osmpbf.Node:
-			lat, lon := int32(math.Round(e.Lat*1e7)), int32(math.Round(e.Lon*1e7))
-			if err := nw.add(e.ID, lat, lon); err != nil {
-				d.fail(err)
-				return
-			}
-			d.extendBounds(e.Lon, e.Lat)
-			if len(e.Tags) > 0 {
-				if m, ok := classify.Classify(e.Tags, classify.Point); ok {
-					p := feature.LonLatToWorld(e.Lon, e.Lat)
-					d.addPoint(m.Kind, m.Attr, p, pointName(e.Tags))
+	err = blockPipeline(p, nodes, d.workers(), st,
+		func() func(*primBlock) (*nodeBlock, error) {
+			sc := newScratch()
+			return sc.decodeNodes
+		},
+		func(nb *nodeBlock) error {
+			defer putNodeBuf(nb.nodes)
+			for _, n := range nb.nodes {
+				if err := nw.add(n.id, n.lat, n.lon); err != nil {
+					return err
 				}
 			}
-		case *osmpbf.Way:
-			d.addWay(e)
-		}
-	})
+			if nb.hasBounds {
+				d.extendBounds(float64(nb.bounds[0])/1e7, float64(nb.bounds[1])/1e7)
+				d.extendBounds(float64(nb.bounds[2])/1e7, float64(nb.bounds[3])/1e7)
+			}
+			base := uint32(len(d.nameBytes))
+			d.nameBytes = append(d.nameBytes, nb.names...)
+			for _, pf := range nb.points {
+				pf.NameOff += base
+				d.points = append(d.points, pf)
+			}
+			return nil
+		})
 	if err != nil {
-		return err
+		nw.w.Flush()
+		nw.f.Close()
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	nf, err := nw.close()
 	if err != nil {
@@ -201,36 +222,58 @@ func (d *Data) ReadElements(path string, st *progress.Stage) error {
 	return nil
 }
 
-// fail records the first error from a callback; reading stops at the next block.
-func (d *Data) fail(err error) {
-	if d.failure == nil {
-		d.failure = err
+// ReadWays is the third pass over one file. It keeps the ways that are
+// classified or used by a multipolygon and replaces their node ids with
+// coordinates as it goes. ReadRelations must have run on every input first, and
+// ReadNodes on every input.
+func (d *Data) ReadWays(path string, st *progress.Stage) error {
+	if !slices.IsSorted(d.memberIDs) {
+		slices.Sort(d.memberIDs)
+		d.memberIDs = slices.Compact(d.memberIDs)
 	}
-}
+	p, err := openPBF(path)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	_, ways, _, err := p.spans()
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	setWork(p, st, ways)
+	// Resolve the node ids as the ways are read if the node files fit in the
+	// memory budget; otherwise keep the ids and let Resolve sweep the files.
+	d.inline = d.nodes.bytes() <= d.nodeCache
 
-func (d *Data) addWay(w *osmpbf.Way) {
-	_, member := slices.BinarySearch(d.memberIDs, w.ID)
-	rec := wayRec{ID: w.ID, Version: w.Info.Version, Kind: NoKind}
-	closed := len(w.NodeIDs) >= 4 && w.NodeIDs[0] == w.NodeIDs[len(w.NodeIDs)-1]
-	if m, ok := classify.Classify(w.Tags, classify.Line); ok {
-		rec.Kind, rec.Attr = m.Kind, m.Attr
-	} else if closed && !member {
-		if m, ok := classify.Classify(w.Tags, classify.Area); ok {
-			rec.Kind, rec.Attr, rec.Area = m.Kind, m.Attr, true
-		}
+	member := func(id int64) bool {
+		_, ok := slices.BinarySearch(d.memberIDs, id)
+		return ok
 	}
-	if rec.Kind == NoKind && !member {
-		return
+	err = blockPipeline(p, ways, d.workers(), st,
+		func() func(*primBlock) (*wayBlock, error) {
+			sc := newScratch()
+			if d.inline {
+				sc.nodes = &d.nodes
+			}
+			return func(pb *primBlock) (*wayBlock, error) { return sc.decodeWays(pb, member) }
+		},
+		func(wb *wayBlock) error {
+			base := d.refs.n
+			err := d.refs.addBytes(wb.refs)
+			putRefBuf(wb.refs)
+			if err != nil {
+				return err
+			}
+			for _, w := range wb.ways {
+				w.RefStart += base
+				d.ways = append(d.ways, w)
+			}
+			return nil
+		})
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
 	}
-	rec.RefStart = d.refs.n
-	for _, id := range w.NodeIDs {
-		if err := d.refs.add(id); err != nil {
-			d.fail(err)
-			return
-		}
-	}
-	rec.RefCount = uint32(len(w.NodeIDs))
-	d.ways = append(d.ways, rec)
+	return nil
 }
 
 // pointName returns the label for a point feature: its name, or its house
@@ -240,21 +283,6 @@ func pointName(tags map[string]string) string {
 		return hn
 	}
 	return tags["name"]
-}
-
-// addPoint stores a point feature. Names longer than 65535 bytes are truncated.
-func (d *Data) addPoint(kind, attr uint8, p orb.Point, name string) {
-	if len(name) > 65535 {
-		name = name[:65535]
-	}
-	pf := pointFeature{X: float32(p[0]), Y: float32(p[1]), NameOff: uint32(len(d.nameBytes)), NameLen: uint16(len(name)), Kind: kind, Attr: attr}
-	d.nameBytes = append(d.nameBytes, name...)
-	d.points = append(d.points, pf)
-}
-
-func pointBox(p orb.Point) [4]float32 {
-	x, y := float32(p[0]), float32(p[1])
-	return [4]float32{x, y, x, y}
 }
 
 func (d *Data) extendBounds(lon, lat float64) {
@@ -269,46 +297,16 @@ func (d *Data) extendBounds(lon, lat float64) {
 	d.Bounds[3] = max(d.Bounds[3], lat)
 }
 
-// readFile decodes a PBF file and calls handle for every node, way, and relation.
-// Bytes read are added to st.
-func (d *Data) readFile(path string, st *progress.Stage, handle func(any)) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	dec := osmpbf.NewDecoder(&progress.Reader{R: f, Stage: st})
-	workers := d.Workers
-	if workers <= 0 {
-		workers = 1
-	}
-	if err := dec.Start(workers); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	for {
-		v, err := dec.Decode()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-		handle(v)
-		if d.failure != nil {
-			return d.failure
-		}
-	}
-	return nil
+// ReleaseNodes deletes the node files. Call it after Resolve, once the node
+// positions are stored in the way references.
+func (d *Data) ReleaseNodes() error {
+	return d.nodes.release()
 }
 
 // Finalize closes the raw reference file and removes duplicate ways and
 // relations across inputs, keeping the highest version of each.
 func (d *Data) Finalize() error {
 	if err := d.refs.close(); err != nil {
-		return err
-	}
-	if err := d.mapRefs(); err != nil {
 		return err
 	}
 	d.ways = dedupeWays(d.ways)
@@ -445,20 +443,4 @@ func (d *Data) Geom(i int) orb.Geometry {
 	}
 	p := d.points[i-len(d.ways)-len(d.mem)]
 	return orb.Point{float64(p.X), float64(p.Y)}
-}
-
-// readFile decodes a PBF file and calls handle for every node, way, and relation.
-// Bytes read are added to st.
-func (d *Data) wayPoints(start uint64, count uint32) []orb.Point {
-	out := make([]orb.Point, 0, count)
-	for k := uint64(0); k < uint64(count); k++ {
-		slot := d.refMap[(start+k)*8:]
-		x := math.Float32frombits(binary.LittleEndian.Uint32(slot))
-		if x != x { // NaN marks a missing node
-			continue
-		}
-		y := math.Float32frombits(binary.LittleEndian.Uint32(slot[4:]))
-		out = append(out, orb.Point{float64(x), float64(y)})
-	}
-	return out
 }

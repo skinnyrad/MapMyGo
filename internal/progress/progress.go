@@ -18,7 +18,7 @@ var Interval = 2 * time.Second
 type Stage struct {
 	name  string
 	unit  string
-	total int64
+	total atomic.Int64
 	done  atomic.Int64
 	start time.Time
 	out   io.Writer
@@ -30,7 +30,8 @@ type Stage struct {
 // Start begins a stage and prints its heading. total is the number of units
 // expected, or 0 when unknown.
 func Start(name, unit string, total int64) *Stage {
-	s := &Stage{name: name, unit: unit, total: total, start: time.Now(), out: os.Stderr, stop: make(chan struct{})}
+	s := &Stage{name: name, unit: unit, start: time.Now(), out: os.Stderr, stop: make(chan struct{})}
+	s.total.Store(total)
 	if total > 0 {
 		fmt.Fprintf(s.out, "==> %s (%s %s)\n", name, humanCount(total), unit)
 	} else {
@@ -48,6 +49,14 @@ func (s *Stage) Add(n int64) {
 	}
 }
 
+// SetTotal changes the expected number of units, for a stage that only learns
+// its amount of work after it has started.
+func (s *Stage) SetTotal(n int64) {
+	if s != nil {
+		s.total.Store(n)
+	}
+}
+
 // Set sets the completed units to an absolute value.
 func (s *Stage) Set(n int64) {
 	s.done.Store(n)
@@ -60,8 +69,8 @@ func (s *Stage) Finish() {
 		s.wg.Wait()
 		done := s.done.Load()
 		elapsed := time.Since(s.start).Round(time.Millisecond)
-		if s.total > 0 {
-			done = max(done, s.total)
+		if total := s.total.Load(); total > 0 {
+			done = max(done, total)
 		}
 		fmt.Fprintf(s.out, "    done: %s %s in %s\n", humanCount(done), s.unit, elapsed)
 	})
@@ -85,14 +94,14 @@ func (s *Stage) print() {
 	done := s.done.Load()
 	elapsed := time.Since(s.start)
 	rate := float64(done) / elapsed.Seconds()
-	if s.total > 0 {
-		pct := 100 * float64(done) / float64(s.total)
+	if total := s.total.Load(); total > 0 {
+		pct := 100 * float64(done) / float64(total)
 		eta := "?"
-		if rate > 0 && done < s.total {
-			eta = fmtDuration(time.Duration(float64(s.total-done) / rate * float64(time.Second)))
+		if rate > 0 && done < total {
+			eta = fmtDuration(time.Duration(float64(total-done) / rate * float64(time.Second)))
 		}
 		fmt.Fprintf(s.out, "    %5.1f%%  %s / %s %s  %s/s  elapsed %s  eta %s\n",
-			pct, humanCount(done), humanCount(s.total), s.unit, humanCount(int64(rate)), fmtDuration(elapsed), eta)
+			pct, humanCount(done), humanCount(total), s.unit, humanCount(int64(rate)), fmtDuration(elapsed), eta)
 		return
 	}
 	fmt.Fprintf(s.out, "    %s %s  %s/s  elapsed %s\n", humanCount(done), s.unit, humanCount(int64(rate)), fmtDuration(elapsed))

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strings"
 
 	"mapmygo/internal/config"
@@ -42,12 +43,24 @@ func runCreate(args []string) error {
 	maxZoom := fs.Int("max-zoom", 0, "highest zoom level to generate")
 	memoryGB := fs.Int("memory-limit", 0, "memory limit in GB (default 8)")
 	tempDir := fs.String("temp-dir", "", "directory for temporary files (default: the system temp directory)")
+	cpuProfile := fs.String("cpuprofile", "", "write a CPU profile to this file (for performance work)")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(positional) == 0 {
 		return errors.New("give at least one input: mapmygo create [flags] a.osm.pbf [more.osm.pbf] [water.shp]")
+	}
+	if *cpuProfile != "" {
+		pf, err := os.Create(*cpuProfile)
+		if err != nil {
+			return err
+		}
+		defer pf.Close()
+		if err := pprof.StartCPUProfile(pf); err != nil {
+			return err
+		}
+		defer pprof.StopCPUProfile()
 	}
 	for _, p := range positional {
 		k, err := inputs.Detect(p)

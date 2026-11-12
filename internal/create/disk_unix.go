@@ -12,3 +12,14 @@ func freeBytes(dir string) int64 {
 	}
 	return int64(st.Bavail) * int64(st.Bsize)
 }
+
+// sameDisk reports whether two directories are on the same file system. When
+// either cannot be checked it says true, which makes the caller assume the
+// space is shared.
+func sameDisk(a, b string) bool {
+	var sa, sb syscall.Statfs_t
+	if syscall.Statfs(a, &sa) != nil || syscall.Statfs(b, &sb) != nil {
+		return true
+	}
+	return sa.Fsid == sb.Fsid
+}

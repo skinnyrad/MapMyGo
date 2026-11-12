@@ -6,3 +6,8 @@ package create
 func freeBytes(dir string) int64 {
 	return -1
 }
+
+// sameDisk assumes the directories share a disk, which is the safe estimate.
+func sameDisk(a, b string) bool {
+	return true
+}

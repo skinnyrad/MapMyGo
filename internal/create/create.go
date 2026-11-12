@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"sort"
@@ -95,16 +96,23 @@ func Run(opts Options) error {
 	if err != nil {
 		return err
 	}
+	data.SetMemoryBudget(int64(limit) << 30)
 	defer data.Close()
 
-	for _, p := range pbfs {
-		if err := readPass(data, p, "pass 1 of 2: relations", (*osm.Data).ReadRelations); err != nil {
-			return err
-		}
-	}
-	for _, p := range pbfs {
-		if err := readPass(data, p, "pass 2 of 2: nodes and ways", (*osm.Data).ReadElements); err != nil {
-			return err
+	// Every input's nodes are read before any input's ways, so a way can use
+	// nodes from a neighbouring file.
+	for _, pass := range []struct {
+		name string
+		fn   func(*osm.Data, string, *progress.Stage) error
+	}{
+		{"pass 1 of 3: relations", (*osm.Data).ReadRelations},
+		{"pass 2 of 3: nodes", (*osm.Data).ReadNodes},
+		{"pass 3 of 3: ways", (*osm.Data).ReadWays},
+	} {
+		for _, p := range pbfs {
+			if err := readPass(data, p, pass.name, pass.fn); err != nil {
+				return err
+			}
 		}
 	}
 	st := progress.Start("finishing reads", "items", 0)
@@ -113,6 +121,16 @@ func Run(opts Options) error {
 		return err
 	}
 	st.Finish()
+	// Node ids become positions here, either by sweeping the node files or, when
+	// they were looked up while reading, by checking the result. The node files
+	// are not needed after that, so their disk space is returned before the tiles
+	// are written.
+	if err := data.Resolve(progress.Start); err != nil {
+		return err
+	}
+	if err := data.ReleaseNodes(); err != nil {
+		return err
+	}
 
 	for _, p := range oceans {
 		st := progress.Start("ocean polygons: "+p, "shapes", 0)
@@ -124,13 +142,6 @@ func Run(opts Options) error {
 		}
 	}
 
-	st = progress.Start("resolving node references", "ways", int64(data.WayCount()))
-	if err := data.Resolve(st); err != nil {
-		st.Finish()
-		return err
-	}
-	st.Finish()
-
 	st = progress.Start("assembling multipolygons", "relations", int64(data.RelationCount()))
 	if err := data.BuildRelations(st); err != nil {
 		st.Finish()
@@ -139,7 +150,7 @@ func Run(opts Options) error {
 	st.Finish()
 
 	enabled, minZoom := kindTables(cfg)
-	db, err := mbtiles.Create(cfg.Output)
+	db, err := mbtiles.CreateBulk(cfg.Output)
 	if err != nil {
 		return err
 	}
@@ -167,7 +178,7 @@ func Run(opts Options) error {
 		KindEnabled: enabled,
 		KindMinZoom: minZoom,
 		StartStage: func(total int64) *progress.Stage {
-			return progress.Start("writing tiles", "feature-tiles", total)
+			return progress.Start("writing tiles", "jobs", total)
 		},
 	}, func(t tiler.Tile) error {
 		batch = append(batch, mbtiles.Tile{Z: t.Z, X: t.X, Y: t.Y, Data: t.Data})
@@ -183,6 +194,13 @@ func Run(opts Options) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "    %d tiles written in %s\n", written, time.Since(tileStart).Round(time.Second))
+
+	st = progress.Start("indexing tiles", "", 0)
+	if err := db.Finish(); err != nil {
+		st.Finish()
+		return err
+	}
+	st.Finish()
 
 	st = progress.Start("writing metadata", "", 0)
 	meta, err := metadata(cfg, data, enabled, minZoom)
@@ -211,16 +229,27 @@ func readPass(data *osm.Data, path, name string, pass func(*osm.Data, string, *p
 	return err
 }
 
-// Measured on a 4.2 GB US South extract: node records take about 2.1x the PBF
-// size, way references about 1.2x, and the output about 0.7x. The estimate is
-// deliberately generous so that a run does not start and then fail partway.
+// Disk use, as multiples of the input PBF size. Measured on the Alabama and
+// Tennessee extracts: node records take about 2.4x (16 bytes per node), way
+// references about 1.3x (8 bytes per reference), and the output about 0.85x.
+// Nodes are deleted once the references are resolved, so the peak is the larger of
+// "nodes and references" and "references and output". The estimate is rounded up
+// so that a run does not start and then fail partway.
 const (
-	tempFactor   = 3.6
-	outputFactor = 0.8
+	nodeFactor   = 2.4
+	refFactor    = 1.3
+	outputFactor = 0.85
 )
+
+// peakFactor returns the estimated peak disk use per input byte.
+func peakFactor() float64 {
+	return max(nodeFactor+refFactor, refFactor+outputFactor)
+}
 
 // checkDisk refuses to start when the estimated temporary and output space
 // exceeds what is free. Unknown free space (some platforms) skips the check.
+// The temporary directory and the output may be on different disks, so each is
+// checked against its own share.
 func checkDisk(cfg config.Config, pbfs []string, workers int) error {
 	var pbfBytes int64
 	for _, p := range pbfs {
@@ -228,20 +257,36 @@ func checkDisk(cfg config.Config, pbfs []string, workers int) error {
 			pbfBytes += info.Size()
 		}
 	}
-	need := int64(float64(pbfBytes) * (tempFactor + outputFactor))
 	dir := cfg.TempDir
 	if dir == "" {
 		dir = os.TempDir()
 	}
+	outDir := filepath.Dir(cfg.Output)
+	need := int64(float64(pbfBytes) * peakFactor())
 	free := freeBytes(dir)
 	if free < 0 {
 		return nil
 	}
-	if free < need {
-		return fmt.Errorf("not enough disk space: about %s needed in %s, %s free (use --temp-dir to choose another location)",
-			humanBytes(need), dir, humanBytes(free))
+	if sameDisk(dir, outDir) {
+		if free < need {
+			return fmt.Errorf("not enough disk space: about %s needed in %s, %s free (use --temp-dir to choose another location)",
+				humanBytes(need), dir, humanBytes(free))
+		}
+		fmt.Fprintf(os.Stderr, "disk: about %s needed, %s free in %s\n", humanBytes(need), humanBytes(free), dir)
+		return nil
 	}
-	fmt.Fprintf(os.Stderr, "disk: about %s needed, %s free in %s\n", humanBytes(need), humanBytes(free), dir)
+	tempNeed := int64(float64(pbfBytes) * (nodeFactor + refFactor))
+	outNeed := int64(float64(pbfBytes) * outputFactor)
+	if free < tempNeed {
+		return fmt.Errorf("not enough disk space: about %s needed in %s, %s free (use --temp-dir to choose another location)",
+			humanBytes(tempNeed), dir, humanBytes(free))
+	}
+	if outFree := freeBytes(outDir); outFree >= 0 && outFree < outNeed {
+		return fmt.Errorf("not enough disk space for the output: about %s needed in %s, %s free",
+			humanBytes(outNeed), outDir, humanBytes(outFree))
+	}
+	fmt.Fprintf(os.Stderr, "disk: about %s needed in %s (%s free), %s for the output\n",
+		humanBytes(tempNeed), dir, humanBytes(free), humanBytes(outNeed))
 	return nil
 }
 

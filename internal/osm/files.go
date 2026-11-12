@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,10 +21,6 @@ const nodeRecSize = 16 // int64 id, int32 lat, int32 lon (degrees * 1e7), little
 // sampleEvery is the spacing of the in-memory index over node files. A lookup
 // searches the index, then one block of this many records.
 const sampleEvery = 256
-
-// missingRef is the value stored for a way reference whose node is not in the
-// inputs. Stored coordinates are float32 bit patterns, so NaN is never a real position.
-var missingRef = math.Float32bits(float32(math.NaN()))
 
 // nodeWriter appends node records to a file. Records must arrive in ID order,
 // as PBF files store them.
@@ -80,6 +75,7 @@ func (w *nodeWriter) close() (*nodeFile, error) {
 
 // nodeFile is a memory-mapped, ID-sorted array of node records.
 type nodeFile struct {
+	path    string
 	m       mmap.MMap
 	f       *os.File
 	n       int
@@ -88,7 +84,7 @@ type nodeFile struct {
 
 func openNodeFile(path string, n int) (*nodeFile, error) {
 	if n == 0 {
-		return &nodeFile{}, nil
+		return &nodeFile{path: path}, nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -99,7 +95,7 @@ func openNodeFile(path string, n int) (*nodeFile, error) {
 		f.Close()
 		return nil, err
 	}
-	return &nodeFile{m: m, f: f, n: n}, nil
+	return &nodeFile{path: path, m: m, f: f, n: n}, nil
 }
 
 func (nf *nodeFile) close() error {
@@ -171,6 +167,27 @@ func (s *nodeSet) lookup(id int64) (lat, lon int32, ok bool) {
 	return 0, 0, false
 }
 
+// bytes returns the size of the node records in all files.
+func (s *nodeSet) bytes() int64 {
+	var n int64
+	for _, nf := range s.files {
+		n += int64(nf.n) * nodeRecSize
+	}
+	return n
+}
+
+// release closes the node files and deletes them. Ways are resolved while they
+// are read, so once every input's ways are read the nodes are no longer needed,
+// and their disk space is returned before the tiles are written.
+func (s *nodeSet) release() error {
+	var errs []error
+	for _, nf := range s.files {
+		errs = append(errs, nf.close(), os.Remove(nf.path))
+	}
+	s.files = nil
+	return errors.Join(errs...)
+}
+
 func (s *nodeSet) close() error {
 	var errs []error
 	for _, nf := range s.files {
@@ -199,6 +216,13 @@ func (w *int64Writer) add(v int64) error {
 	binary.LittleEndian.PutUint64(w.b[:], uint64(v))
 	_, err := w.w.Write(w.b[:])
 	w.n++
+	return err
+}
+
+// addBytes appends already-encoded values: len(b)/8 of them.
+func (w *int64Writer) addBytes(b []byte) error {
+	_, err := w.w.Write(b)
+	w.n += uint64(len(b) / 8)
 	return err
 }
 

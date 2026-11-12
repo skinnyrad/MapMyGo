@@ -1,8 +1,6 @@
 package osm
 
 import (
-	"encoding/binary"
-	"math"
 	"os"
 	"runtime"
 	"sync"
@@ -10,89 +8,40 @@ import (
 	"github.com/edsrzf/mmap-go"
 	"github.com/paulmach/orb"
 
-	"mapmygo/internal/feature"
 	"mapmygo/internal/progress"
 )
 
-const chunkSize = 8192
+// chunkSize is the number of relations one worker takes at a time. Assembling a
+// relation can take a thousand times longer than another, so chunks are small.
+const chunkSize = 32
 
-// mapRefs maps the reference file read-write so that Resolve can overwrite each
-// reference in place with its node index.
+// wayChunk is the number of ways one worker measures at a time.
+const wayChunk = 8192
+
+// mapRefs maps the reference file for reading. It is called once the references
+// are final; see refs.go for what a reference holds and why the sweep that
+// finalizes them does not use a mapping.
 func (d *Data) mapRefs() error {
-	size := d.refs.n * 8
-	if size == 0 {
+	if d.refs.n == 0 {
 		return nil
 	}
-	f, err := os.OpenFile(tempPath(d.Dir, "refs.bin"), os.O_RDWR, 0)
+	f, err := os.Open(tempPath(d.Dir, "refs.bin"))
 	if err != nil {
 		return err
 	}
-	m, err := mmap.Map(f, mmap.RDWR, 0)
+	defer f.Close() // the mapping stays valid after the file is closed
+	m, err := mmap.Map(f, mmap.RDONLY, 0)
 	if err != nil {
-		f.Close()
 		return err
 	}
 	d.refMap = m
 	return nil
 }
 
-// Resolve replaces each way's node IDs with the coordinates of those nodes,
-// computes each way's bounding box, and drops ways that cannot be drawn. The
-// coordinates are stored as world-coordinate float32 pairs, so drawing a
-// feature needs no further lookups or trigonometry. A node missing from the
-// inputs is stored as missingRef and skipped when the geometry is built.
-func (d *Data) Resolve(st *progress.Stage) error {
-	return parallelChunks(len(d.ways), d.workers(), st, func(lo, hi int) {
-		for i := lo; i < hi; i++ {
-			d.resolveWay(&d.ways[i])
-		}
-	})
-}
-
-func (d *Data) resolveWay(w *wayRec) {
-	box := [4]float32{1e9, 1e9, -1e9, -1e9}
-	var firstID, lastID int64
-	valid := 0
-	for k := uint64(0); k < uint64(w.RefCount); k++ {
-		slot := d.refMap[(w.RefStart+k)*8:]
-		id := int64(binary.LittleEndian.Uint64(slot))
-		lat, lon, ok := d.nodes.lookup(id)
-		if !ok {
-			binary.LittleEndian.PutUint32(slot, missingRef)
-			binary.LittleEndian.PutUint32(slot[4:], missingRef)
-			continue
-		}
-		p := feature.LonLatToWorld(float64(lon)/1e7, float64(lat)/1e7)
-		binary.LittleEndian.PutUint32(slot, math.Float32bits(float32(p[0])))
-		binary.LittleEndian.PutUint32(slot[4:], math.Float32bits(float32(p[1])))
-		if valid == 0 {
-			firstID = id
-		}
-		lastID = id
-		valid++
-		box[0] = min(box[0], float32(p[0]))
-		box[1] = min(box[1], float32(p[1]))
-		box[2] = max(box[2], float32(p[0]))
-		box[3] = max(box[3], float32(p[1]))
-	}
-	if valid == 0 {
-		w.Kind = NoKind
-		return
-	}
-	w.Box = box
-	if w.Area {
-		if valid < 4 || firstID != lastID {
-			w.Kind = NoKind
-		}
-	} else if w.Kind != NoKind && valid < 2 {
-		w.Kind = NoKind
-	}
-}
-
 // BuildRelations assembles each multipolygon relation into a feature.
 func (d *Data) BuildRelations(st *progress.Stage) error {
 	results := make([][]memFeature, (len(d.rels)+chunkSize-1)/chunkSize)
-	err := parallelChunks(len(d.rels), d.workers(), st, func(lo, hi int) {
+	err := parallelChunks(len(d.rels), d.workers(), chunkSize, st, func(lo, hi int) {
 		var out []memFeature
 		for i := lo; i < hi; i++ {
 			if f, ok := d.relationFeature(d.rels[i]); ok {
@@ -150,7 +99,7 @@ func (d *Data) workers() int {
 
 // parallelChunks runs fn over [0, n) in chunks on several goroutines and
 // reports each finished chunk to st.
-func parallelChunks(n, workers int, st *progress.Stage, fn func(lo, hi int)) error {
+func parallelChunks(n, workers, chunk int, st *progress.Stage, fn func(lo, hi int)) error {
 	if n == 0 {
 		return nil
 	}
@@ -169,8 +118,8 @@ func parallelChunks(n, workers int, st *progress.Stage, fn func(lo, hi int)) err
 			}
 		}()
 	}
-	for lo := 0; lo < n; lo += chunkSize {
-		jobs <- [2]int{lo, min(lo+chunkSize, n)}
+	for lo := 0; lo < n; lo += chunk {
+		jobs <- [2]int{lo, min(lo+chunk, n)}
 	}
 	close(jobs)
 	wg.Wait()

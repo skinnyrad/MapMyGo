@@ -28,10 +28,14 @@ const schema = `
 CREATE TABLE metadata (name TEXT, value TEXT);
 CREATE UNIQUE INDEX metadata_index ON metadata (name);
 CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
-CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
 `
 
-func open(path string, mustExist bool) (*DB, error) {
+// tileIndex is created by Create with the tables, or by CreateBulk's Finish after
+// the bulk load: maintaining it during millions of inserts in random order costs
+// far more than building it once.
+const tileIndex = `CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);`
+
+func open(path string, mustExist bool, pragmas string) (*DB, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -41,7 +45,7 @@ func open(path string, mustExist bool) (*DB, error) {
 			return nil, err
 		}
 	}
-	dsn := url.URL{Scheme: "file", Path: abs, RawQuery: "_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)"}
+	dsn := url.URL{Scheme: "file", Path: abs, RawQuery: "_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)" + pragmas}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, err
@@ -53,23 +57,45 @@ func open(path string, mustExist bool) (*DB, error) {
 
 // Open opens an existing MBTiles file for reading and writing.
 func Open(path string) (*DB, error) {
-	return open(path, true)
+	return open(path, true, "")
 }
 
-// Create makes a new MBTiles file. It fails if the file already exists.
+// Create makes a new MBTiles file that is ready for ordinary use, including
+// Put's replace-on-conflict. It fails if the file already exists.
 func Create(path string) (*DB, error) {
+	return create(path, "", schema+tileIndex)
+}
+
+// CreateBulk makes a new MBTiles file for loading many tiles in one go, as the
+// converter does. It is much faster than Create but gives up safety: the file
+// has no journal and is not synced, so a crash leaves it unusable, and it has no
+// tile index until Finish is called, so Put inserts without replacing. The
+// pragmas apply to this connection only; files opened later behave as usual.
+func CreateBulk(path string) (*DB, error) {
+	return create(path, "&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)&_pragma=locking_mode(EXCLUSIVE)&_pragma=cache_size(-262144)", schema)
+}
+
+func create(path, pragmas, ddl string) (*DB, error) {
 	if _, err := os.Stat(path); err == nil {
 		return nil, fmt.Errorf("%s already exists", path)
 	}
-	d, err := open(path, false)
+	d, err := open(path, false, pragmas)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := d.db.Exec(schema); err != nil {
+	if _, err := d.db.Exec(ddl); err != nil {
 		d.Close()
 		return nil, err
 	}
 	return d, nil
+}
+
+// Finish builds the tile index of a file made by CreateBulk. Call it once, after
+// the last tile is written. Tiles are inserted without the index, so a duplicate
+// coordinate is reported here as an error rather than replaced.
+func (d *DB) Finish() error {
+	_, err := d.db.Exec(tileIndex)
+	return err
 }
 
 func (d *DB) Close() error {
