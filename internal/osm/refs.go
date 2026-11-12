@@ -78,13 +78,27 @@ func (d *Data) slot(i uint64) uint64 {
 
 // SetMemoryBudget tells the reader how much memory it may use for node data. A
 // node file that fits in half the budget is looked up directly while ways are
-// read; a larger one is joined with the references in chunks of an eighth of the
-// budget. References bigger than a quarter of the budget are put in location
-// order before drawing (see reorder.go), since the page cache cannot hold them.
+// read. A larger one is joined with the references in passes that each cover as
+// many nodes as two fifths of the budget holds, with an index table of up to a
+// fifth of the budget. Each pass reads and rewrites all the references, and the
+// disk is what limits the sweep, so fewer, bigger passes are much faster.
+// References bigger than a quarter of the budget are put in location order before
+// drawing (see reorder.go), since the page cache cannot hold them.
 func (d *Data) SetMemoryBudget(bytes int64) {
 	d.nodeCache = bytes / 2
-	d.sweepNodes = int(max(bytes/8/nodeRecSize, 1<<20))
+	d.sweepNodes = int(max(bytes*2/5/nodeRecSize, 1<<20))
+	d.indexLimit = max(bytes/5, 256<<20)
 	d.reorderMin = bytes / 4
+}
+
+// evenChunk returns the size of the chunks to cut n items into: the fewest
+// chunks of at most max items, made equal so that none is a stub.
+func evenChunk(n, max int) int {
+	if n <= 0 || max <= 0 {
+		return max
+	}
+	passes := (n + max - 1) / max
+	return (n + passes - 1) / passes
 }
 
 // Resolve finishes the way references: it looks up any node ids that were not
@@ -173,12 +187,13 @@ func (d *Data) sweep(start func(name, unit string, total int64) *progress.Stage)
 	}
 	defer f.Close()
 
-	chunk := d.sweepNodes
-	if chunk <= 0 {
-		chunk = 1 << 22
+	maxChunk := d.sweepNodes
+	if maxChunk <= 0 {
+		maxChunk = 1 << 22
 	}
 	for fi := len(d.nodes.files) - 1; fi >= 0; fi-- {
 		nf := d.nodes.files[fi]
+		chunk := evenChunk(nf.n, maxChunk)
 		for a := 0; a < nf.n; a += chunk {
 			b := min(a+chunk, nf.n)
 			if err := d.sweepChunk(f, nf, a, b); err != nil {
@@ -200,7 +215,11 @@ func (d *Data) sweepChunk(f *os.File, nf *nodeFile, a, b int) error {
 	lo, hi := nf.idAt(a), nf.idAt(b-1)
 	// Building the index also reads the chunk from disk, in order, so the lookups
 	// that follow are served from memory.
-	ci := buildChunkIndex(nf, a, b, d.workers())
+	limit := d.indexLimit
+	if limit <= 0 {
+		limit = 768 << 20
+	}
+	ci := buildChunkIndex(nf, a, b, d.workers(), limit)
 	find := nf.find
 	if ci != nil {
 		find = ci.find

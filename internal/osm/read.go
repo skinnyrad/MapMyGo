@@ -79,8 +79,9 @@ type Data struct {
 	// looked up directly while ways are read, and the nodes per chunk when it is
 	// swept instead.
 	nodeCache  int64
-	sweepNodes int
-	inline     bool // whether ways were resolved while they were read
+	sweepNodes int   // most nodes one sweep pass covers
+	indexLimit int64 // largest chunk index table, in bytes
+	inline     bool  // whether ways were resolved while they were read
 
 	// Reorder runs when the references are bigger than reorderMin bytes, in
 	// reorderParts partitions (0 chooses the number from the size).

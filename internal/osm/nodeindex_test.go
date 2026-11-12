@@ -37,7 +37,7 @@ func TestChunkIndexMatchesSearch(t *testing.T) {
 		for _, workers := range []int{1, 3, 16} {
 			for _, rng := range [][2]int{{0, 5000}, {0, 1}, {4999, 5000}, {17, 18}, {100, 1234}, {2500, 4999}, {63, 129}} {
 				a, b := rng[0], rng[1]
-				ci := buildChunkIndex(nf, a, b, workers)
+				ci := buildChunkIndex(nf, a, b, workers, 0)
 				if ci == nil {
 					t.Fatalf("gap %d: no index for [%d,%d)", gap, a, b)
 				}
@@ -68,8 +68,15 @@ func TestChunkIndexTooSparseFallsBack(t *testing.T) {
 	old := maxIndexBytes
 	defer func() { maxIndexBytes = old }()
 	maxIndexBytes = 64 // far smaller than the table this range needs
-	if ci := buildChunkIndex(nf, 0, 1000, 4); ci != nil {
+	if ci := buildChunkIndex(nf, 0, 1000, 4, 0); ci != nil {
 		t.Fatal("expected no index for a range this sparse")
+	}
+	maxIndexBytes = old
+	if ci := buildChunkIndex(nf, 0, 1000, 4, 64); ci != nil { // the same through the limit
+		t.Fatal("expected no index when the limit is below the table size")
+	}
+	if ci := buildChunkIndex(nf, 0, 1000, 4, 1<<30); ci == nil {
+		t.Fatal("expected an index when the limit is generous")
 	}
 }
 
@@ -99,7 +106,7 @@ func BenchmarkLookup(b *testing.B) {
 			}
 		}
 	})
-	ci := buildChunkIndex(nf, 0, n, 8)
+	ci := buildChunkIndex(nf, 0, n, 8, 0)
 	if ci == nil {
 		b.Fatal("no index")
 	}
@@ -112,7 +119,49 @@ func BenchmarkLookup(b *testing.B) {
 	})
 	b.Run("build", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			buildChunkIndex(nf, 0, n, 8)
+			buildChunkIndex(nf, 0, n, 8, 0)
 		}
 	})
+}
+
+func TestEvenChunk(t *testing.T) {
+	for _, tc := range []struct{ n, max, want int }{
+		{557_840_000, 214_000_000, 185_946_667}, // three equal passes, not 214M + 214M + a 130M stub
+		{10, 4, 4},                              // three chunks of 4, 4, 2
+		{12, 4, 4},                              // exactly three
+		{9, 4, 3},                               // three chunks of 3, not 4, 4, 1
+		{3, 4, 3},                               // fits in one
+		{1, 4, 1},
+	} {
+		got := evenChunk(tc.n, tc.max)
+		if got != tc.want {
+			t.Errorf("evenChunk(%d, %d) = %d, want %d", tc.n, tc.max, got, tc.want)
+		}
+		// However it is cut, no chunk exceeds max and none is empty.
+		passes := (tc.n + got - 1) / got
+		if got > tc.max || passes*got < tc.n || (passes-1)*got >= tc.n {
+			t.Errorf("evenChunk(%d, %d) = %d does not cover n in %d passes", tc.n, tc.max, got, passes)
+		}
+	}
+}
+
+func TestSetMemoryBudgetSizing(t *testing.T) {
+	d := &Data{}
+	d.SetMemoryBudget(8 << 30)
+	// 8 GB: passes of up to ~214M nodes (3.4 GB of node records), an index of up
+	// to 1.6 GB, and references reordered above 2 GB.
+	if d.sweepNodes < 200_000_000 || d.sweepNodes > 230_000_000 {
+		t.Errorf("sweepNodes = %d for an 8 GB budget", d.sweepNodes)
+	}
+	if d.indexLimit != (8<<30)/5 {
+		t.Errorf("indexLimit = %d", d.indexLimit)
+	}
+	if d.reorderMin != 2<<30 {
+		t.Errorf("reorderMin = %d", d.reorderMin)
+	}
+	// A tiny budget still gets a floor, so the sweep never works in absurd slivers.
+	d.SetMemoryBudget(1 << 20)
+	if d.sweepNodes < 1<<20 || d.indexLimit < 256<<20 {
+		t.Errorf("tiny budget: sweepNodes = %d, indexLimit = %d", d.sweepNodes, d.indexLimit)
+	}
 }

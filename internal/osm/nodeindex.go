@@ -27,16 +27,23 @@ type rankWord struct {
 	rank uint64 // nodes in the chunk before this word
 }
 
-// maxIndexBytes bounds the table. A chunk whose ids are spread so thinly that
-// the table would be larger than this falls back to searching the file.
-var maxIndexBytes = 768 << 20
+// maxIndexBytes caps the table below whatever limit a caller passes. It is
+// effectively unlimited; tests lower it to force the search fallback.
+var maxIndexBytes = int64(1) << 62
 
-// buildChunkIndex indexes records [a, b) of nf using several goroutines. It
-// returns nil when the ids are too spread out for a table to be worth its size.
-func buildChunkIndex(nf *nodeFile, a, b, workers int) *chunkIndex {
+// buildChunkIndex indexes records [a, b) of nf using several goroutines. A chunk
+// whose ids are spread so thinly that the table would be larger than limit bytes
+// (or than maxIndexBytes) gets no index, and the caller searches the file. A
+// limit of 0 means only maxIndexBytes applies. The chunk's ids can be far apart
+// (an extract holds a small share of all ids), so the table is range/4 bytes: for
+// the 186 million nodes of a third of US South that is about 1.1 GB.
+func buildChunkIndex(nf *nodeFile, a, b, workers int, limit int64) *chunkIndex {
+	if limit <= 0 || limit > maxIndexBytes {
+		limit = maxIndexBytes
+	}
 	lo, hi := nf.idAt(a), nf.idAt(b-1)
 	words := int((hi-lo)>>6) + 1
-	if int64(words)*16 > int64(maxIndexBytes) {
+	if int64(words)*16 > limit {
 		return nil
 	}
 	c := &chunkIndex{lo: lo, hi: hi, first: a, table: make([]rankWord, words)}
