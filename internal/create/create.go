@@ -174,9 +174,7 @@ func Run(opts Options) error {
 	}
 
 	for _, p := range oceans {
-		st := progress.Start("ocean polygons: "+p, "shapes", 0)
-		n, err := data.ReadOcean(p, st)
-		st.Finish()
+		n, err := data.ReadOcean(p, progress.Start)
 		fmt.Fprintf(os.Stderr, "    %d polygons overlap the input area\n", n)
 		if err != nil {
 			return err

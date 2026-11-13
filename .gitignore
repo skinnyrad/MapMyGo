@@ -22,7 +22,7 @@ tiles/
 data/
 
 # Build output
-/mapmygo
+/mapmygo*
 /bin/
 /dist/
 *.exe

@@ -2,6 +2,7 @@ package osm
 
 import (
 	"archive/zip"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
@@ -9,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/jonas-p/go-shp"
+	"github.com/edsrzf/mmap-go"
 	"github.com/paulmach/orb"
 	"github.com/paulmach/orb/clip"
 	"github.com/paulmach/orb/planar"
@@ -34,8 +35,8 @@ import (
 // is lost in it: use OSM's water polygons when the coast matters.
 //
 // Coordinates are read as degrees or as Web Mercator metres.
-func (d *Data) ReadOcean(path string, st *progress.Stage) (int, error) {
-	shpPath, cleanup, err := locateShapefile(path, d.Dir)
+func (d *Data) ReadOcean(path string, start func(name, unit string, total int64) *progress.Stage) (int, error) {
+	shpPath, cleanup, err := locateShapefile(path, d.Dir, start)
 	if err != nil {
 		return 0, err
 	}
@@ -46,73 +47,192 @@ func (d *Data) ReadOcean(path string, st *progress.Stage) (int, error) {
 		return 0, fmt.Errorf("ocean kind missing from classify table")
 	}
 
-	r, err := shp.Open(shpPath)
+	st := start("ocean polygons: "+path, "shapes", 0)
+	defer st.Finish()
+	sf, err := openShapefile(shpPath)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", path, err)
 	}
-	defer r.Close()
+	defer sf.close()
+	st.SetTotal(int64(len(sf.offsets)))
 
-	project := projector(r.BBox())
+	project := projector(sf.bbox)
 	area := padBound(d.worldBox(), splitPad)
+
+	// The shapes are decoded in parallel, in chunks. A shape outside the area is
+	// rejected from its bounding box alone, without decoding its points, and the
+	// chunks' results are joined in file order so the output does not depend on
+	// how the work was shared.
+	const chunk = 16
+	type result struct {
+		mem  []memFeature
+		land []landRing
+		err  error
+	}
+	results := make([]result, (len(sf.offsets)+chunk-1)/chunk)
+	parallelChunks(len(sf.offsets), d.workers(), chunk, st, func(lo, hi int) {
+		var r result
+		for i := lo; i < hi; i++ {
+			rings, err := sf.rings(i, project, area)
+			if err != nil {
+				r.err = fmt.Errorf("%s: %w", path, err)
+				break
+			}
+			if len(rings) == 0 {
+				continue
+			}
+			if isWorldOutline(rings) {
+				// Natural Earth style: the first ring is the world, the rest is land.
+				for _, ring := range rings[1:] {
+					if intersects(ring.box, area) {
+						r.land = append(r.land, ring)
+					}
+				}
+				continue
+			}
+			r.mem = append(r.mem, waterPolygons(kind, rings, area)...)
+		}
+		results[lo/chunk] = r
+	})
 	var land []landRing
 	direct := 0
-	for r.Next() {
-		st.Add(1)
-		_, shape := r.Shape()
-		poly, ok := shape.(*shp.Polygon)
-		if !ok || !intersects(shapeBound(poly.Box, project), area) {
-			continue
+	for _, r := range results {
+		if r.err != nil {
+			return 0, r.err
 		}
-		rings := shapeRings(poly, project)
-		if isWorldOutline(rings) {
-			// Natural Earth style: the first ring is the world, the rest is land.
-			for _, ring := range rings[1:] {
-				if intersects(ring.box, area) {
-					land = append(land, ring)
-				}
-			}
-			continue
-		}
-		direct += d.addWaterPolygons(kind, rings, area)
+		d.mem = append(d.mem, r.mem...)
+		direct += len(r.mem)
+		land = append(land, r.land...)
 	}
-	if err := r.Err(); err != nil {
-		return 0, fmt.Errorf("%s: %w", path, err)
-	}
+	st.Finish()
 	if len(land) == 0 {
 		return direct, nil
 	}
-	return direct + d.addSea(kind, area, land), nil
+	return direct + d.addSea(kind, area, land, start), nil
+}
+
+// shapefile is a .shp file mapped into memory, with the position of each record.
+type shapefile struct {
+	m       mmap.MMap
+	bbox    shpBox
+	offsets []int // start of each record's content
+}
+
+type shpBox struct{ minX, minY, maxX, maxY float64 }
+
+func openShapefile(path string) (*shapefile, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() // the mapping stays valid after the file is closed
+	m, err := mmap.Map(f, mmap.RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	sf := &shapefile{m: m}
+	if len(m) < 100 || binary.BigEndian.Uint32(m[0:4]) != 9994 {
+		sf.close()
+		return nil, fmt.Errorf("not a shapefile")
+	}
+	f64 := func(i int) float64 { return math.Float64frombits(binary.LittleEndian.Uint64(m[i:])) }
+	sf.bbox = shpBox{f64(36), f64(44), f64(52), f64(60)}
+	if sf.readIndex(path) {
+		return sf, nil
+	}
+	// Each record is an 8-byte header (number and length in 16-bit words, big
+	// endian) and its content. Walking the headers finds every record without
+	// reading the content.
+	for pos := 100; pos+8 <= len(m); {
+		n := int(binary.BigEndian.Uint32(m[pos+4:])) * 2
+		if pos+8+n > len(m) {
+			break // a truncated last record
+		}
+		sf.offsets = append(sf.offsets, pos+8)
+		pos += 8 + n
+	}
+	return sf, nil
+}
+
+// readIndex takes the record positions from the .shx file beside the .shp, if
+// there is one that agrees with it. Each entry is 8 bytes: the record's offset
+// and content length in 16-bit words, big endian.
+func (sf *shapefile) readIndex(shpPath string) bool {
+	idx, err := os.ReadFile(strings.TrimSuffix(shpPath, filepath.Ext(shpPath)) + ".shx")
+	if err != nil || len(idx) < 100 || binary.BigEndian.Uint32(idx) != 9994 {
+		return false
+	}
+	offsets := make([]int, 0, (len(idx)-100)/8)
+	for pos := 100; pos+8 <= len(idx); pos += 8 {
+		at := int(binary.BigEndian.Uint32(idx[pos:]))*2 + 8
+		n := int(binary.BigEndian.Uint32(idx[pos+4:])) * 2
+		if at < 108 || at+n > len(sf.m) {
+			return false
+		}
+		offsets = append(offsets, at)
+	}
+	sf.offsets = offsets
+	return true
+}
+
+func (sf *shapefile) close() error { return sf.m.Unmap() }
+
+// Shape types that begin with the polygon layout: Polygon, PolygonZ, PolygonM.
+// The extra Z and M values that follow the points are not used.
+func isPolygonType(t uint32) bool { return t == 5 || t == 15 || t == 25 }
+
+// rings returns the rings of record i in world coordinates, or nil when it is
+// not a polygon or its bounds miss the area. Outer rings are clockwise in the
+// file, which is positive here (see signedArea).
+func (sf *shapefile) rings(i int, project func(x, y float64) orb.Point, area orb.Bound) ([]landRing, error) {
+	end := len(sf.m)
+	if i+1 < len(sf.offsets) {
+		end = sf.offsets[i+1] - 8
+	}
+	rec := sf.m[sf.offsets[i]:end]
+	if len(rec) < 44 || !isPolygonType(binary.LittleEndian.Uint32(rec)) {
+		return nil, nil
+	}
+	f64 := func(i int) float64 { return math.Float64frombits(binary.LittleEndian.Uint64(rec[i:])) }
+	if !intersects(shapeBound(shpBox{f64(4), f64(12), f64(20), f64(28)}, project), area) {
+		return nil, nil
+	}
+	nParts := int(binary.LittleEndian.Uint32(rec[36:]))
+	nPoints := int(binary.LittleEndian.Uint32(rec[40:]))
+	pointsAt := 44 + 4*nParts
+	if nParts < 0 || nPoints < 0 || pointsAt+16*nPoints > len(rec) {
+		return nil, fmt.Errorf("record %d is damaged", i+1)
+	}
+	var out []landRing
+	for p := 0; p < nParts; p++ {
+		from := int(binary.LittleEndian.Uint32(rec[44+4*p:]))
+		to := nPoints
+		if p+1 < nParts {
+			to = int(binary.LittleEndian.Uint32(rec[44+4*(p+1):]))
+		}
+		if from < 0 || to > nPoints || from > to {
+			return nil, fmt.Errorf("record %d is damaged", i+1)
+		}
+		if to-from < 4 {
+			continue
+		}
+		ring := make([]orb.Point, 0, to-from)
+		for k := from; k < to; k++ {
+			at := pointsAt + 16*k
+			ring = append(ring, project(f64(at), f64(at+8)))
+		}
+		out = append(out, landRing{pts: ring, box: orb.Ring(ring).Bound()})
+	}
+	return out, nil
 }
 
 // shapeBound converts a shapefile box to a world-coordinate bound.
-func shapeBound(b shp.Box, project func(x, y float64) orb.Point) orb.Bound {
-	a, c := project(b.MinX, b.MinY), project(b.MaxX, b.MaxY)
+func shapeBound(b shpBox, project func(x, y float64) orb.Point) orb.Bound {
+	a, c := project(b.minX, b.minY), project(b.maxX, b.maxY)
 	return orb.Bound{
 		Min: orb.Point{math.Min(a[0], c[0]), math.Min(a[1], c[1])},
 		Max: orb.Point{math.Max(a[0], c[0]), math.Max(a[1], c[1])},
 	}
-}
-
-// shapeRings returns the rings of a shape in world coordinates. Outer rings are
-// clockwise in the file, which is positive here (see signedArea).
-func shapeRings(p *shp.Polygon, project func(x, y float64) orb.Point) []landRing {
-	var out []landRing
-	for i := 0; i < len(p.Parts); i++ {
-		start := int(p.Parts[i])
-		end := len(p.Points)
-		if i+1 < len(p.Parts) {
-			end = int(p.Parts[i+1])
-		}
-		ring := make([]orb.Point, 0, end-start)
-		for _, pt := range p.Points[start:end] {
-			ring = append(ring, project(pt.X, pt.Y))
-		}
-		if len(ring) < 4 {
-			continue
-		}
-		out = append(out, landRing{pts: ring, box: orb.Ring(ring).Bound()})
-	}
-	return out
 }
 
 // isWorldOutline reports whether a shape is a world outline with land cut out:
@@ -125,11 +245,10 @@ func isWorldOutline(rings []landRing) bool {
 	return b.Max[0]-b.Min[0] > 0.9 && b.Max[1]-b.Min[1] > 0.5
 }
 
-// addWaterPolygons adds each outer ring that overlaps area as a sea polygon,
-// with the holes of the shape that lie inside it as islands. It returns the
-// number added.
-func (d *Data) addWaterPolygons(kind uint8, rings []landRing, area orb.Bound) int {
-	added := 0
+// waterPolygons returns each outer ring that overlaps area as a sea polygon,
+// with the holes of the shape that lie inside it as islands.
+func waterPolygons(kind uint8, rings []landRing, area orb.Bound) []memFeature {
+	var out []memFeature
 	for _, outer := range rings {
 		if signedArea(outer.pts) <= 0 || !intersects(outer.box, area) {
 			continue
@@ -143,10 +262,16 @@ func (d *Data) addWaterPolygons(kind uint8, rings []landRing, area orb.Bound) in
 		}
 		b := outer.box
 		box := [4]float32{float32(b.Min[0]), float32(b.Min[1]), float32(b.Max[0]), float32(b.Max[1])}
-		d.mem = append(d.mem, memFeature{Kind: kind, Box: box, Geom: poly})
-		added++
+		out = append(out, memFeature{Kind: kind, Box: box, Geom: poly})
 	}
-	return added
+	return out
+}
+
+// addWaterPolygons adds the polygons of waterPolygons and returns how many.
+func (d *Data) addWaterPolygons(kind uint8, rings []landRing, area orb.Bound) int {
+	m := waterPolygons(kind, rings, area)
+	d.mem = append(d.mem, m...)
+	return len(m)
 }
 
 // landRing is one land ring from the water-polygon file, with its bounds.
@@ -156,29 +281,41 @@ type landRing struct {
 }
 
 // addSea adds one sea feature per zoom-6 cell that overlaps area and is not
-// entirely land. It returns the number of features added.
-func (d *Data) addSea(kind uint8, area orb.Bound, land []landRing) int {
+// entirely land. It returns the number of features added. Each cell is cut
+// independently, so the cells are shared among the workers.
+func (d *Data) addSea(kind uint8, area orb.Bound, land []landRing, start func(name, unit string, total int64) *progress.Stage) int {
 	const side = 1 << bucketZoom
 	x0, x1 := int(math.Floor(area.Min[0]*side)), int(math.Floor(area.Max[0]*side))
 	y0, y1 := int(math.Floor(area.Min[1]*side)), int(math.Floor(area.Max[1]*side))
-	added := 0
+	var cells []orb.Bound
 	for bx := max(x0, 0); bx <= min(x1, side-1); bx++ {
 		for by := max(y0, 0); by <= min(y1, side-1); by++ {
 			cell := orb.Bound{
 				Min: orb.Point{float64(bx)/side - splitPad, float64(by)/side - splitPad},
 				Max: orb.Point{float64(bx+1)/side + splitPad, float64(by+1)/side + splitPad},
 			}
-			if !intersects(cell, area) {
-				continue
+			if intersects(cell, area) {
+				cells = append(cells, cell)
 			}
-			sea, ok := seaInCell(cell, land)
-			if !ok {
-				continue
-			}
-			box := [4]float32{float32(cell.Min[0]), float32(cell.Min[1]), float32(cell.Max[0]), float32(cell.Max[1])}
-			d.mem = append(d.mem, memFeature{Kind: kind, Box: box, Geom: sea})
-			added++
 		}
+	}
+	st := start("ocean: cutting the sea into cells", "cells", int64(len(cells)))
+	defer st.Finish()
+	seas := make([]orb.Polygon, len(cells))
+	parallelChunks(len(cells), d.workers(), 1, st, func(lo, hi int) {
+		if sea, ok := seaInCell(cells[lo], land); ok {
+			seas[lo] = sea
+		}
+	})
+	added := 0
+	for i, sea := range seas {
+		if sea == nil {
+			continue
+		}
+		cell := cells[i]
+		box := [4]float32{float32(cell.Min[0]), float32(cell.Min[1]), float32(cell.Max[0]), float32(cell.Max[1])}
+		d.mem = append(d.mem, memFeature{Kind: kind, Box: box, Geom: sea})
+		added++
 	}
 	return added
 }
@@ -240,8 +377,8 @@ const splitPad = 1e-5
 // coordinates. Files in longitude and latitude (such as Natural Earth) have
 // coordinates within [-180, 180] x [-90, 90]; anything else is taken to be
 // Web Mercator metres (EPSG:3857, as in OSM's water polygons).
-func projector(b shp.Box) func(x, y float64) orb.Point {
-	if b.MinX >= -180.5 && b.MaxX <= 180.5 && b.MinY >= -90.5 && b.MaxY <= 90.5 {
+func projector(b shpBox) func(x, y float64) orb.Point {
+	if b.minX >= -180.5 && b.maxX <= 180.5 && b.minY >= -90.5 && b.maxY <= 90.5 {
 		return func(x, y float64) orb.Point { return feature.LonLatToWorld(x, y) }
 	}
 	return feature.MercatorToWorld
@@ -257,7 +394,7 @@ func signedArea(r []orb.Point) float64 {
 
 // locateShapefile returns the path of a .shp file, extracting it from a zip
 // when needed. The returned cleanup removes any temporary files.
-func locateShapefile(path, parent string) (string, func(), error) {
+func locateShapefile(path, parent string, start func(name, unit string, total int64) *progress.Stage) (string, func(), error) {
 	if strings.HasSuffix(strings.ToLower(path), ".shp") {
 		return path, func() {}, nil
 	}
@@ -278,7 +415,15 @@ func locateShapefile(path, parent string) (string, func(), error) {
 			continue
 		}
 		out := filepath.Join(dir, filepath.Base(f.Name))
-		if err := extractZipFile(f, out); err != nil {
+		// The index file is small and saves a walk over the whole .shp file.
+		stem := strings.TrimSuffix(f.Name, filepath.Ext(f.Name))
+		for _, x := range zr.File {
+			if strings.EqualFold(x.Name, stem+".shx") || strings.EqualFold(x.Name, stem+".SHX") {
+				extractZipFile(x, strings.TrimSuffix(out, filepath.Ext(out))+".shx", nil)
+				break
+			}
+		}
+		if err := extractZipFile(f, out, start); err != nil {
 			cleanup()
 			return "", nil, err
 		}
@@ -288,7 +433,7 @@ func locateShapefile(path, parent string) (string, func(), error) {
 	return "", nil, fmt.Errorf("%s: no .shp file inside the zip", path)
 }
 
-func extractZipFile(f *zip.File, dst string) error {
+func extractZipFile(f *zip.File, dst string, start func(name, unit string, total int64) *progress.Stage) error {
 	rc, err := f.Open()
 	if err != nil {
 		return err
@@ -299,6 +444,12 @@ func extractZipFile(f *zip.File, dst string) error {
 		return err
 	}
 	defer out.Close()
-	_, err = io.Copy(out, rc)
+	if start == nil {
+		_, err = io.Copy(out, rc)
+		return err
+	}
+	st := start("extracting "+f.Name, "bytes", int64(f.UncompressedSize64))
+	defer st.Finish()
+	_, err = io.Copy(out, &progress.Reader{R: rc, Stage: st})
 	return err
 }
