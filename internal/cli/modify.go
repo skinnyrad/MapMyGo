@@ -15,8 +15,7 @@ import (
 
 func runModify(args []string) error {
 	fs := flag.NewFlagSet("modify", flag.ContinueOnError)
-	configPath := fs.String("config", "", "YAML config file (rules are read from its modify section)")
-	interactive := fs.Bool("i", false, "open the interactive menu")
+	cf := addConfigFlags(fs, false)
 	workers := fs.Int("workers", 0, "worker threads (0 = one per CPU)")
 	batch := fs.Int("batch-size", 0, "tiles per database transaction")
 	positional, err := parseArgs(fs, args)
@@ -32,7 +31,7 @@ func runModify(args []string) error {
 		return fmt.Errorf("modify needs an MBTiles file: %w", err)
 	}
 
-	cfg, err := loadConfig(*configPath)
+	cfg, err := cf.config()
 	if err != nil {
 		return err
 	}
@@ -50,7 +49,7 @@ func runModify(args []string) error {
 	}
 	defer db.Close()
 
-	if isInteractive(*interactive, *configPath) {
+	if cf.menu() {
 		schema, err := scanFile(db, cfg.Workers)
 		if err != nil {
 			return err
@@ -63,12 +62,12 @@ func runModify(args []string) error {
 		if !ok {
 			return nil
 		}
-		if err := askSave(cfg); err != nil {
-			return err
-		}
 	}
 
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := cf.saveTo(cfg); err != nil {
 		return err
 	}
 	rules, err := edit.CompileRules(cfg.Modify)

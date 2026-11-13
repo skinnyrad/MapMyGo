@@ -35,8 +35,7 @@ func fileNames(paths []string) string {
 func runCreate(args []string) error {
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	output := fs.String("output", "", "output MBTiles file (default "+config.DefaultOutput+")")
-	configPath := fs.String("config", "", "YAML config file with settings (not input files)")
-	interactive := fs.Bool("i", false, "open the interactive menu")
+	cf := addConfigFlags(fs, true)
 	workers := fs.Int("workers", 0, "worker threads (0 = one per CPU)")
 	batch := fs.Int("batch-size", 0, "tiles per database transaction")
 	minZoom := fs.Int("min-zoom", 0, "lowest zoom level to generate")
@@ -47,6 +46,12 @@ func runCreate(args []string) error {
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
+	}
+	if cf.generating() {
+		if len(positional) > 0 {
+			return errors.New("--generate-config takes no input files")
+		}
+		return generateConfig(cf, "Generate config file", "output", "name", "attribution", "min_zoom", "max_zoom", "layers", "workers", "batch_size", "memory_limit")
 	}
 	if len(positional) == 0 {
 		return errors.New("give at least one input: mapmygo create [flags] a.osm.pbf [more.osm.pbf] [water.shp]")
@@ -72,7 +77,7 @@ func runCreate(args []string) error {
 		}
 	}
 
-	cfg, err := loadConfig(*configPath)
+	cfg, err := cf.config()
 	if err != nil {
 		return err
 	}
@@ -99,7 +104,7 @@ func runCreate(args []string) error {
 		cfg.TempDir = *tempDir
 	}
 
-	if isInteractive(*interactive, *configPath) {
+	if cf.menu() {
 		extra := []field{readOnlyField("Input files (from the command line)", fileNames(positional))}
 		ok, err := runMenu("Create MBTiles", &cfg, nil, extra,
 			"output", "name", "attribution", "min_zoom", "max_zoom", "layers", "workers", "batch_size", "memory_limit")
@@ -109,12 +114,12 @@ func runCreate(args []string) error {
 		if !ok {
 			return nil
 		}
-		if err := askSave(cfg); err != nil {
-			return err
-		}
 	}
 
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := cf.saveTo(cfg); err != nil {
 		return err
 	}
 	if cfg.Output == "" {
@@ -128,4 +133,25 @@ func runCreate(args []string) error {
 		Output: cfg.Output,
 		Config: cfg,
 	})
+}
+
+// generateConfig opens the menu with no input files and saves the result to
+// the --generate-config file.
+func generateConfig(cf configFlags, title string, names ...string) error {
+	cfg, err := cf.config()
+	if err != nil {
+		return err
+	}
+	ok, err := runMenu(title, &cfg, nil, nil, names...)
+	if err != nil || !ok {
+		return err
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := config.Save(*cf.generate, cfg); err != nil {
+		return err
+	}
+	fmt.Println("saved", *cf.generate)
+	return nil
 }

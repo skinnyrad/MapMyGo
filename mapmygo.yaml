@@ -1,0 +1,306 @@
+# MapMyGo configuration. Values shown are the defaults.
+# Flags override this file; the interactive menu overrides both.
+
+output: alabama.mbtiles
+on_conflict: ""
+name: MapMyGo
+attribution: © OpenStreetMap contributors
+min_zoom: 0
+max_zoom: 14
+workers: 0
+batch_size: 5000
+memory_limit_gb: 8
+temp_dir: ""
+layers:
+    aerodrome_label:
+        enabled: true
+        min_zoom: 10
+        classes:
+            international: 10
+            military: 10
+            other: 10
+            private: 10
+            public: 10
+            regional: 10
+    aeroway:
+        enabled: true
+        min_zoom: 11
+        classes:
+            aerodrome: 11
+            airstrip: 11
+            airstrip_area: 11
+            apron: 11
+            hangar: 11
+            helipad: 11
+            heliport: 11
+            jet_bridge: 11
+            jet_bridge_area: 11
+            model_runway: 11
+            model_runway_area: 11
+            parking_position: 11
+            parking_position_area: 11
+            runway: 11
+            runway_area: 11
+            stopway: 11
+            stopway_area: 11
+            taxilane: 11
+            taxilane_area: 11
+            taxiway: 11
+            taxiway_area: 11
+    boundary:
+        enabled: true
+        min_zoom: 0
+        classes:
+            country: 0
+            district: 10
+            local: 12
+            region: 8
+            state: 3
+    building:
+        enabled: true
+        min_zoom: 13
+        by_area: true
+        classes:
+            building: 13
+    housenumber:
+        enabled: true
+        min_zoom: 14
+        classes:
+            housenumber: 14
+    landcover:
+        enabled: true
+        min_zoom: 0
+        by_area: true
+        classes:
+            allotments: 0
+            bare_rock: 0
+            beach: 0
+            dune: 0
+            farm: 0
+            farmland: 0
+            fell: 0
+            flowerbed: 0
+            forest: 0
+            garden: 0
+            glacier: 0
+            golf_course: 0
+            grass: 0
+            grassland: 0
+            heath: 0
+            ice_shelf: 0
+            meadow: 0
+            orchard: 0
+            park: 0
+            plant_nursery: 0
+            recreation_ground: 0
+            sand: 0
+            scree: 0
+            scrub: 0
+            shrubbery: 0
+            tundra: 0
+            village_green: 0
+            vineyard: 0
+            wetland: 0
+            wood: 0
+    landuse:
+        enabled: true
+        min_zoom: 4
+        by_area: true
+        classes:
+            bus_station: 11
+            cemetery: 11
+            college: 11
+            commercial: 11
+            dam: 11
+            garages: 11
+            grave_yard: 11
+            hospital: 11
+            industrial: 11
+            kindergarten: 11
+            library: 11
+            military: 9
+            neighbourhood: 11
+            pitch: 11
+            playground: 11
+            quarry: 11
+            quarter: 11
+            railway: 11
+            residential: 8
+            retail: 11
+            school: 11
+            stadium: 11
+            suburb: 11
+            theme_park: 11
+            track: 11
+            university: 11
+            zoo: 11
+    mountain_peak:
+        enabled: true
+        min_zoom: 11
+        classes:
+            peak: 11
+            volcano: 11
+    park:
+        enabled: true
+        min_zoom: 11
+        classes:
+            national_park: 11
+            nature_reserve: 11
+            protected_area: 11
+    place:
+        enabled: true
+        min_zoom: 0
+        classes:
+            borough: 10
+            city: 5
+            continent: 0
+            country: 3
+            hamlet: 12
+            island: 12
+            isolated_dwelling: 13
+            locality: 13
+            neighbourhood: 13
+            province: 5
+            quarter: 12
+            state: 4
+            suburb: 11
+            town: 8
+            town_large: 7
+            village: 10
+            village_large: 9
+    poi:
+        enabled: true
+        min_zoom: 12
+        classes:
+            area_name: 14
+            attraction: 12
+            bank: 14
+            bar: 14
+            building_name: 14
+            bus: 12
+            cafe: 14
+            campsite: 14
+            cemetery: 14
+            clothing_store: 14
+            college: 14
+            fast_food: 14
+            fire_station: 14
+            fuel: 14
+            golf: 14
+            grocery: 14
+            harbor: 14
+            hospital: 12
+            library: 14
+            lodging: 14
+            museum: 14
+            office: 14
+            other: 14
+            park: 14
+            parking: 14
+            pharmacy: 14
+            place_of_worship: 14
+            playground: 14
+            police: 14
+            post: 14
+            railway: 12
+            restaurant: 14
+            school: 14
+            shop: 14
+            stadium: 14
+            toilets: 14
+            town_hall: 14
+            zoo: 14
+    transportation:
+        enabled: true
+        min_zoom: 4
+        classes:
+            bridleway: 14
+            bus_guideway: 11
+            busway: 11
+            cycleway: 14
+            ferry: 9
+            footway: 14
+            funicular: 14
+            light_rail: 11
+            living_street: 12
+            monorail: 14
+            motorway: 4
+            motorway_link: 9
+            narrow_gauge: 10
+            path: 14
+            pedestrian: 14
+            preserved: 14
+            primary: 7
+            primary_link: 10
+            raceway: 12
+            rail: 10
+            rail_main: 8
+            rail_service: 14
+            residential: 12
+            road: 12
+            secondary: 9
+            secondary_link: 10
+            service: 13
+            steps: 14
+            subway: 14
+            tertiary: 11
+            tertiary_link: 11
+            track: 13
+            tram: 14
+            trunk: 5
+            trunk_link: 9
+            unclassified: 12
+    transportation_name:
+        enabled: true
+        min_zoom: 8
+        classes:
+            bus_guideway: 14
+            busway: 14
+            ferry: 12
+            minor: 13
+            motorway: 7
+            path: 14
+            primary: 10
+            raceway: 14
+            rail: 14
+            secondary: 11
+            service: 14
+            tertiary: 13
+            track: 13
+            transit: 14
+            trunk: 8
+    water:
+        enabled: true
+        min_zoom: 0
+        by_area: true
+        classes:
+            dock: 6
+            lake: 6
+            ocean: 0
+            pond: 6
+            river: 6
+            swimming_pool: 6
+    water_name:
+        enabled: true
+        min_zoom: 14
+        classes:
+            bay: 14
+            canal: 14
+            ditch: 14
+            dock: 14
+            drain: 14
+            lake: 14
+            pond: 14
+            river: 14
+            river_line: 14
+            stream: 14
+    waterway:
+        enabled: true
+        min_zoom: 8
+        classes:
+            canal: 12
+            ditch: 12
+            drain: 12
+            river: 8
+            stream: 12
+modify: []

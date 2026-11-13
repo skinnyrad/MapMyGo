@@ -212,23 +212,3 @@ func runMenu(title string, cfg *config.Config, schema *scan.Schema, extra []fiel
 		}
 	}
 }
-
-// askSave asks whether to save the configuration to a YAML file. The default is No.
-func askSave(cfg config.Config) error {
-	var save bool
-	if err := huh.NewConfirm().Title("Save this configuration to a YAML file?").Affirmative("Yes").Negative("No").Value(&save).Run(); err != nil {
-		return err
-	}
-	if !save {
-		return nil
-	}
-	path := "mapmygo.yaml"
-	if err := huh.NewInput().Title("File path").Value(&path).Run(); err != nil {
-		return err
-	}
-	if err := config.Save(path, cfg); err != nil {
-		return err
-	}
-	fmt.Println("saved", path)
-	return nil
-}

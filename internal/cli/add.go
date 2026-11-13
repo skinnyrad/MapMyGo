@@ -10,14 +10,19 @@ import (
 
 func runAdd(args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
-	configPath := fs.String("config", "", "YAML config file with settings (not input files)")
-	interactive := fs.Bool("i", false, "open the interactive menu")
+	cf := addConfigFlags(fs, true)
 	onConflict := fs.String("on-conflict", "", "replace, merge, or skip (default: replace; merge for ocean polygons)")
 	workers := fs.Int("workers", 0, "worker threads (0 = one per CPU)")
 	batch := fs.Int("batch-size", 0, "tiles per database transaction")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
+	}
+	if cf.generating() {
+		if len(positional) > 0 {
+			return errors.New("--generate-config takes no input files")
+		}
+		return generateConfig(cf, "Generate config file", "on_conflict", "workers", "batch_size")
 	}
 	if len(positional) < 2 {
 		return errors.New("usage: mapmygo add [flags] target.mbtiles source.osm.pbf [water.shp ...]")
@@ -37,7 +42,7 @@ func runAdd(args []string) error {
 		}
 	}
 
-	cfg, err := loadConfig(*configPath)
+	cfg, err := cf.config()
 	if err != nil {
 		return err
 	}
@@ -52,7 +57,7 @@ func runAdd(args []string) error {
 		cfg.BatchSize = *batch
 	}
 
-	if isInteractive(*interactive, *configPath) {
+	if cf.menu() {
 		extra := []field{
 			readOnlyField("Target MBTiles file", target),
 			readOnlyField("Sources (from the command line)", fileNames(sources)),
@@ -64,12 +69,12 @@ func runAdd(args []string) error {
 		if !ok {
 			return nil
 		}
-		if err := askSave(cfg); err != nil {
-			return err
-		}
 	}
 
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := cf.saveTo(cfg); err != nil {
 		return err
 	}
 	return errors.New("add is not built yet: it needs the PBF reader and tiling, which come next")

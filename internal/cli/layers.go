@@ -107,7 +107,11 @@ func layerRow(cfg *config.Config, layer string) string {
 	if !l.Enabled {
 		state = "hidden"
 	}
-	row := fmt.Sprintf("%-16s %-10s %2d classes", layer, state, len(layerClasses(layer)))
+	width := len(layer)
+	for _, n := range layerNames(cfg) {
+		width = max(width, len(n))
+	}
+	row := fmt.Sprintf("%-*s %-10s %2d classes", width, layer, state, len(layerClasses(layer)))
 	if n := changedClasses(cfg, layer); n > 0 {
 		row += fmt.Sprintf(", %d changed", n)
 	} else if layerChanged(cfg, layer) {

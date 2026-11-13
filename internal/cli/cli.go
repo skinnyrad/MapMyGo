@@ -7,26 +7,20 @@ import (
 	"os"
 	"strings"
 
-	"golang.org/x/term"
-
 	"mapmygo/internal/config"
 )
 
 const usageText = `Usage: mapmygo <command> [flags] [files...]
 
 Commands:
-  create       Build a new MBTiles file from OSM PBF files (and optional ocean polygons)
-               mapmygo create [--output f] a.osm.pbf [b.osm.pbf ...] [water.shp]
-  add          Add data from PBF files or ocean polygons to an existing MBTiles file
-               mapmygo add target.mbtiles source.osm.pbf [water.shp ...]
-  modify       Remove features from an MBTiles file by rule
-               mapmygo modify target.mbtiles
-  config init  Write the default configuration to a YAML file
-  serve        Serve tiles from an MBTiles or PMTiles file over HTTP
-               mapmygo serve [flags] tiles.mbtiles   (or just: mapmygo tiles.mbtiles)
+  serve           Serve tiles from an MBTiles or PMTiles file over HTTP
+  create          Build a new MBTiles file from OSM PBF files (and optional ocean polygons)
+  add             Add data from PBF files or ocean polygons to an existing MBTiles file
+  modify          Remove features from an MBTiles file by rule
 
-Input files are recognised by their contents, not their names.
-Add -i to create, add, or modify to open the interactive menu.`
+Generic flags:
+  -h, --help      show a help message
+  -v, --version   show the version of mapmygo`
 
 // Run executes the command named by args[0].
 func Run(args []string) error {
@@ -37,14 +31,15 @@ func Run(args []string) error {
 	switch args[0] {
 	case "serve":
 		return runServe(args[1:])
-	case "config":
-		return runConfig(args[1:])
 	case "modify":
 		return runModify(args[1:])
 	case "create":
 		return runCreate(args[1:])
 	case "add":
 		return runAdd(args[1:])
+	case "version", "-v", "--version":
+		fmt.Println("mapmygo", version())
+		return nil
 	case "help", "-h", "--help":
 		fmt.Println(usageText)
 		return nil
@@ -75,12 +70,59 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	}
 }
 
-// loadConfig returns the configuration from path, or the defaults when path is empty.
-func loadConfig(path string) (config.Config, error) {
-	if path == "" {
-		return config.Default(), nil
+// configFlags are the config-file flags shared by create, add, and modify.
+type configFlags struct {
+	use, load, save, generate *string
+}
+
+func addConfigFlags(fs *flag.FlagSet, generate bool) configFlags {
+	c := configFlags{
+		use:  fs.String("use-config", "", "run with settings from this YAML file, without opening the menu"),
+		load: fs.String("load-config", "", "open the menu with settings loaded from this YAML file"),
+		save: fs.String("save-config", "", "save the final settings to this YAML file"),
 	}
-	return config.Load(path)
+	if generate {
+		c.generate = fs.String("generate-config", "", "open the menu and save a config file, without any input files")
+	}
+	return c
+}
+
+// generating reports whether --generate-config was given.
+func (c configFlags) generating() bool { return c.generate != nil && *c.generate != "" }
+
+// config returns the starting configuration: from --use-config or --load-config,
+// or the defaults.
+func (c configFlags) config() (config.Config, error) {
+	if *c.use != "" && *c.load != "" {
+		return config.Config{}, errors.New("use --use-config or --load-config, not both")
+	}
+	if c.generating() && *c.use != "" {
+		return config.Config{}, errors.New("--generate-config cannot be combined with --use-config")
+	}
+	switch {
+	case *c.use != "":
+		return config.Load(*c.use)
+	case *c.load != "":
+		return config.Load(*c.load)
+	}
+	return config.Default(), nil
+}
+
+// menu reports whether the menu should open: always, except with --use-config.
+func (c configFlags) menu() bool {
+	return *c.use == ""
+}
+
+// saveTo writes cfg to the --save-config file, if one was given.
+func (c configFlags) saveTo(cfg config.Config) error {
+	if *c.save == "" {
+		return nil
+	}
+	if err := config.Save(*c.save, cfg); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "saved", *c.save)
+	return nil
 }
 
 // setFlags reports which flags were given on the command line.
@@ -88,32 +130,4 @@ func setFlags(fs *flag.FlagSet) map[string]bool {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	return set
-}
-
-// isInteractive reports whether the menu should open: either -i was given, or
-// no config file was given and stdin is a terminal.
-func isInteractive(forced bool, configPath string) bool {
-	if forced {
-		return true
-	}
-	return configPath == "" && term.IsTerminal(int(os.Stdin.Fd()))
-}
-
-func runConfig(args []string) error {
-	if len(args) < 1 || args[0] != "init" {
-		return errors.New("usage: mapmygo config init [--out mapmygo.yaml]")
-	}
-	fs := flag.NewFlagSet("config init", flag.ContinueOnError)
-	out := fs.String("out", "mapmygo.yaml", "file to write")
-	if _, err := parseArgs(fs, args[1:]); err != nil {
-		return err
-	}
-	if _, err := os.Stat(*out); err == nil {
-		return fmt.Errorf("%s already exists; choose another --out", *out)
-	}
-	if err := config.Save(*out, config.Default()); err != nil {
-		return err
-	}
-	fmt.Println("wrote", *out)
-	return nil
 }
