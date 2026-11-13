@@ -144,7 +144,14 @@ func compileOperator(arr []any) (predicate, error) {
 			return ok == want
 		}, nil
 	}
-	return nil, fmt.Errorf("unsupported filter operator %q", op)
+	// Anything else is an expression (match, case, coalesce, !, ...).
+	e, err := compileCall(arr, kAny)
+	if err != nil {
+		return nil, fmt.Errorf("unsupported filter operator %q", op)
+	}
+	return func(f Feature) bool {
+		return truthy(e(Ctx{Zoom: f.Zoom, Props: f.Properties, GeomType: f.GeomType}))
+	}, nil
 }
 
 func propertyKey(expr any) (string, error) {
@@ -194,7 +201,13 @@ func compileValue(expr any, legacyProperty bool) (func(Feature) any, error) {
 			}
 			return constant(v[1]), nil
 		}
-		return nil, fmt.Errorf("unsupported expression %q in filter", op)
+		e, err := compileCall(v, kAny)
+		if err != nil {
+			return nil, fmt.Errorf("unsupported expression %q in filter", op)
+		}
+		return func(f Feature) any {
+			return e(Ctx{Zoom: f.Zoom, Props: f.Properties, GeomType: f.GeomType})
+		}, nil
 	}
 	return nil, fmt.Errorf("invalid filter operand %v", expr)
 }

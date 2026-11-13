@@ -27,7 +27,7 @@ func TestDefaultStyleParses(t *testing.T) {
 
 func TestUnsupportedLayersAreSkipped(t *testing.T) {
 	st, err := Parse([]byte(`{"version":8,"layers":[
-		{"id":"labels","type":"symbol","source":"x","source-layer":"place"},
+		{"id":"dots","type":"hillshade","source":"x"},
 		{"id":"bg","type":"background","paint":{"background-color":"#fff"}}
 	]}`))
 	if err != nil {
@@ -44,12 +44,60 @@ func TestRejectsWrongVersion(t *testing.T) {
 	}
 }
 
-func TestRejectsDataDrivenColor(t *testing.T) {
-	_, err := Parse([]byte(`{"version":8,"layers":[
-		{"id":"f","type":"fill","source-layer":"x","paint":{"fill-color":["get","color"]}}
+func TestDataDrivenPaint(t *testing.T) {
+	st, err := Parse([]byte(`{"version":8,"layers":[
+		{"id":"f","type":"fill","source-layer":"x","paint":{
+			"fill-color":["match",["get","class"],"park","#00ff00",["wood","grass"],"#008800","#cccccc"],
+			"fill-opacity":["case",["has","old"],0.5,1]}},
+		{"id":"c","type":"circle","source-layer":"x","paint":{
+			"circle-radius":["interpolate",["linear"],["get","rank"],1,10,3,2]}}
 	]}`))
-	if err == nil {
-		t.Fatal("expected error for data-driven fill-color")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, c := st.Layers[0], st.Layers[1]
+	if !f.DataDriven() || !c.DataDriven() {
+		t.Fatal("layers should be data-driven")
+	}
+	feature := func(props map[string]any) Feature { return Feature{Properties: props, GeomType: "Polygon", Zoom: 10} }
+	for _, tc := range []struct {
+		props map[string]any
+		want  color.NRGBA
+		alpha float64
+	}{
+		{map[string]any{"class": "park"}, color.NRGBA{G: 255, A: 255}, 1},
+		{map[string]any{"class": "grass", "old": true}, color.NRGBA{G: 0x88, A: 255}, 0.5},
+		{map[string]any{"class": "sand"}, color.NRGBA{R: 0xcc, G: 0xcc, B: 0xcc, A: 255}, 1},
+	} {
+		p, err := f.PaintFor(10, feature(tc.props))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Color != tc.want || p.Opacity != tc.alpha {
+			t.Errorf("%v: got %v/%v, want %v/%v", tc.props, p.Color, p.Opacity, tc.want, tc.alpha)
+		}
+	}
+	p, err := c.PaintFor(10, feature(map[string]any{"rank": int64(2)}))
+	if err != nil || p.Radius != 6 {
+		t.Errorf("radius = %v, %v; want 6", p.Radius, err)
+	}
+}
+
+func TestExpressionFilters(t *testing.T) {
+	st, err := Parse([]byte(`{"version":8,"layers":[
+		{"id":"a","type":"fill","source-layer":"x","filter":["!",["==",["get","class"],"b"]]},
+		{"id":"b","type":"fill","source-layer":"x","filter":["match",["get","class"],["a","b"],true,false]}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	feat := func(class string) Feature { return Feature{Properties: map[string]any{"class": class}} }
+	notB, ab := st.Layers[0].Filter, st.Layers[1].Filter
+	if !notB(feat("a")) || notB(feat("b")) {
+		t.Error("! filter wrong")
+	}
+	if !ab(feat("b")) || ab(feat("c")) {
+		t.Error("match filter wrong")
 	}
 }
 
@@ -177,5 +225,28 @@ func TestVisibilityAndZoomRange(t *testing.T) {
 	}
 	if h.Visible(5) {
 		t.Error("hidden layer should not be visible")
+	}
+}
+
+func TestSymbolLayerTextField(t *testing.T) {
+	st, err := Parse([]byte(`{"version":8,"layers":[
+		{"id":"a","type":"symbol","source-layer":"place","layout":{"text-field":"{name}"}},
+		{"id":"b","type":"symbol","source-layer":"place","layout":{"text-field":["coalesce",["get","name"],["get","name:latin"]],"text-transform":"uppercase","symbol-placement":"line"}},
+		{"id":"c","type":"symbol","source-layer":"place","layout":{"icon-image":"x"}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Layers) != 2 || len(st.Skipped) != 1 {
+		t.Fatalf("layers=%d skipped=%v", len(st.Layers), st.Skipped)
+	}
+	if got := st.Layers[0].TextField(map[string]any{"name": "Oslo"}); got != "Oslo" {
+		t.Errorf("template = %q", got)
+	}
+	if got := st.Layers[1].TextField(map[string]any{"name:latin": "Bern"}); got != "Bern" {
+		t.Errorf("coalesce = %q", got)
+	}
+	if st.Layers[1].Placement != "line" || st.Layers[1].TextTransform != "uppercase" {
+		t.Errorf("layout not read: %+v", st.Layers[1])
 	}
 }

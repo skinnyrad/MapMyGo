@@ -218,12 +218,51 @@ func (s *Server) renderTile(z, x, y int, key string) ([]byte, error) {
 	if len(tile) == 0 {
 		return nil, source.ErrNotFound
 	}
-	png, err := s.renderer.Render(tile, z, sub)
+	png, err := s.renderer.Render(tile, z, sub, s.neighbors(pz, px, py, sub)...)
 	if err != nil {
 		return nil, err
 	}
 	s.cache.Add(key, png, len(png))
 	return png, nil
+}
+
+// neighbors loads the stored tiles around (pz, px, py) that can hold part of a
+// label drawn on the requested tile, so that names near its edge are not cut
+// off. When overzooming, only the edges of the stored tile have neighbours that
+// matter; the rest of the surroundings are inside the stored tile itself.
+// Missing or unreadable neighbours are skipped: they only cost labels.
+func (s *Server) neighbors(pz, px, py int, sub render.Subtile) []render.Neighbor {
+	last := 1<<sub.Levels - 1
+	reach := func(i int) []int {
+		out := []int{0}
+		if i == 0 {
+			out = append(out, -1)
+		}
+		if i == last {
+			out = append(out, 1)
+		}
+		return out
+	}
+	n := 1 << pz
+	var out []render.Neighbor
+	for _, dy := range reach(sub.Y) {
+		for _, dx := range reach(sub.X) {
+			nx, ny := px+dx, py+dy
+			if (dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= n || ny >= n {
+				continue
+			}
+			raw, enc, err := s.src.Get(pz, nx, ny)
+			if err != nil {
+				continue
+			}
+			data, err := source.Decompress(raw, enc)
+			if err != nil || len(data) == 0 {
+				continue
+			}
+			out = append(out, render.Neighbor{DX: dx, DY: dy, Data: data})
+		}
+	}
+	return out
 }
 
 func (s *Server) fail(c *gin.Context, err error, z, x, y int) {
