@@ -55,7 +55,7 @@ func setUsage(fs *flag.FlagSet, usage, title string, own ...string) {
 					left += " " + typ
 				}
 				desc := f.Usage
-				if f.DefValue != "" && f.DefValue != "0" && !strings.Contains(desc, "default") {
+				if f.DefValue != "" && f.DefValue != "0" && f.DefValue != "false" && !strings.Contains(desc, "default") {
 					desc += " (default " + f.DefValue + ")"
 				}
 				rows = append(rows, row{left, desc})

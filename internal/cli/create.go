@@ -41,9 +41,11 @@ func runCreate(args []string) error {
 	minZoom := fs.Int("min-zoom", 0, "lowest zoom level to generate")
 	maxZoom := fs.Int("max-zoom", 0, "highest zoom level to generate")
 	memoryGB := fs.Int("memory-limit", 0, "memory limit in GB (default 8)")
-	tempDir := fs.String("temp-dir", "", "directory for temporary files (default: the system temp directory)")
+	tempDir := fs.String("temp-dir", "", "directory for temporary files (default: the system temp directory if the files fit there, else the output's directory)")
+	keepTemp := fs.Bool("leave-temp-files", false, "do not delete the temporary files when the run ends")
+	ignoreLimit := fs.Bool("ignore-storage-limit", false, "run even if the disk space estimate says there is not enough")
 	cpuProfile := fs.String("cpuprofile", "", "write a CPU profile to this file (for performance work)")
-	setUsage(fs, "Usage: mapmygo create [flags] a.osm.pbf [more.osm.pbf] [water.shp]", "Create flags:", "output", "workers", "batch-size", "min-zoom", "max-zoom", "memory-limit", "temp-dir", "cpuprofile")
+	setUsage(fs, "Usage: mapmygo create [flags] a.osm.pbf [more.osm.pbf] [water.shp]", "Create flags:", "output", "workers", "batch-size", "min-zoom", "max-zoom", "memory-limit", "temp-dir", "leave-temp-files", "ignore-storage-limit", "cpuprofile")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -133,6 +135,9 @@ func runCreate(args []string) error {
 		Inputs: positional,
 		Output: cfg.Output,
 		Config: cfg,
+
+		KeepTemp:           *keepTemp,
+		IgnoreStorageLimit: *ignoreLimit,
 	})
 }
 

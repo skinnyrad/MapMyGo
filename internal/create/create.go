@@ -12,6 +12,9 @@ import (
 	"runtime/debug"
 	"sort"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,6 +32,13 @@ type Options struct {
 	Inputs []string // PBF files and ocean polygon files, detected by content
 	Output string
 	Config config.Config
+
+	// KeepTemp leaves the temporary files in place when the run ends, however it
+	// ends. Their location is printed.
+	KeepTemp bool
+	// IgnoreStorageLimit runs even when the disk space estimate says there is not
+	// enough; the space checks' errors become warnings.
+	IgnoreStorageLimit bool
 }
 
 // Run builds the MBTiles file. It fails if Output already exists.
@@ -71,23 +81,49 @@ func Run(opts Options) error {
 		return fmt.Errorf("%s already exists", cfg.Output)
 	}
 
-	if err := checkDisk(cfg, pbfs, workers); err != nil {
-		return err
-	}
-
-	tempDir, cleanup, err := makeTempDir(cfg.TempDir)
+	parent, err := planDisk(cfg, pbfs, opts.IgnoreStorageLimit)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
-	// Remove the temporary files if the run is interrupted, so they are not left behind.
+
+	// Whatever way the run ends (success, error, panic on this goroutine, Ctrl-C,
+	// terminal closed, SIGTERM), the temporary files are removed and so is a
+	// half-written output file. Only a kill -9 or a power cut can leave them.
+	var outputStarted atomic.Bool
+	finished := false
+	var once sync.Once
+	var tempDir string
+	abort := func() {
+		once.Do(func() {
+			if tempDir != "" {
+				if opts.KeepTemp {
+					fmt.Fprintf(os.Stderr, "leaving temporary files in %s\n", tempDir)
+				} else {
+					removeAll(tempDir)
+				}
+			}
+			if outputStarted.Load() && !finished {
+				removeOutput(cfg.Output)
+			}
+		})
+	}
 	interrupts := make(chan os.Signal, 1)
-	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(interrupts)
+	tempDir, err = os.MkdirTemp(parent, "mmg-create-")
+	if err != nil {
+		return err
+	}
+	defer abort()
 	go func() {
-		if _, ok := <-interrupts; ok {
-			cleanup()
-			os.Exit(130)
+		if sig, ok := <-interrupts; ok {
+			fmt.Fprintf(os.Stderr, "\ninterrupted (%v), cleaning up\n", sig)
+			abort()
+			code := 130
+			if s, ok := sig.(syscall.Signal); ok {
+				code = 128 + int(s)
+			}
+			os.Exit(code)
 		}
 	}()
 	fmt.Fprintf(os.Stderr, "temporary files: %s\nmemory limit: %d GB, workers: %d\n", tempDir, limit, workers)
@@ -155,6 +191,7 @@ func Run(opts Options) error {
 	st.Finish()
 
 	enabled, minZoom, floor, area := kindOptions(cfg)
+	outputStarted.Store(true)
 	db, err := mbtiles.CreateBulk(cfg.Output)
 	if err != nil {
 		return err
@@ -221,6 +258,7 @@ func Run(opts Options) error {
 		return err
 	}
 	st.Finish()
+	finished = true
 	fmt.Fprintf(os.Stderr, "done: %s in %s%s\n", cfg.Output, time.Since(start).Round(time.Second), progress.Cores(progress.CPUTime(), time.Since(start)))
 	return nil
 }
@@ -254,61 +292,100 @@ func peakFactor() float64 {
 	return max(nodeFactor+refFactor, refFactor+outputFactor)
 }
 
-// checkDisk refuses to start when the estimated temporary and output space
-// exceeds what is free. Unknown free space (some platforms) skips the check.
-// The temporary directory and the output may be on different disks, so each is
-// checked against its own share.
-func checkDisk(cfg config.Config, pbfs []string, workers int) error {
+// planDisk chooses the directory for the temporary files and checks that the
+// disks have room for them and for the output. With --temp-dir that directory is
+// the only choice. Otherwise the system temp directory is used if the estimate
+// fits there, and the output file's directory if it does not (the system one is
+// often a small RAM-backed tmpfs). With ignore set, a shortage is a warning.
+func planDisk(cfg config.Config, pbfs []string, ignore bool) (string, error) {
 	var pbfBytes int64
 	for _, p := range pbfs {
 		if info, err := os.Stat(p); err == nil {
 			pbfBytes += info.Size()
 		}
 	}
-	dir := cfg.TempDir
-	if dir == "" {
-		dir = os.TempDir()
-	}
 	outDir := filepath.Dir(cfg.Output)
-	need := int64(float64(pbfBytes) * peakFactor())
-	free := freeBytes(dir)
-	if free < 0 {
-		return nil
-	}
-	if sameDisk(dir, outDir) {
-		if free < need {
-			return fmt.Errorf("not enough disk space: about %s needed in %s, %s free (use --temp-dir to choose another location)",
-				humanBytes(need), dir, humanBytes(free))
-		}
-		fmt.Fprintf(os.Stderr, "disk: about %s needed, %s free in %s\n", humanBytes(need), humanBytes(free), dir)
-		return nil
-	}
+	peak := int64(float64(pbfBytes) * peakFactor())
 	tempNeed := int64(float64(pbfBytes) * (nodeFactor + refFactor))
 	outNeed := int64(float64(pbfBytes) * outputFactor)
-	if free < tempNeed {
-		return fmt.Errorf("not enough disk space: about %s needed in %s, %s free (use --temp-dir to choose another location)",
-			humanBytes(tempNeed), dir, humanBytes(free))
+	// Temporary files sharing a disk with the output also share its space.
+	need := func(dir string) int64 {
+		if sameDisk(dir, outDir) {
+			return peak
+		}
+		return tempNeed
+	}
+
+	candidates := []string{cfg.TempDir}
+	if cfg.TempDir == "" {
+		candidates = []string{os.TempDir(), outDir}
+	}
+	chosen := ""
+	for _, c := range candidates {
+		if free := freeBytes(c); free < 0 || free >= need(c) {
+			chosen = c
+			break
+		}
+	}
+	if chosen == "" {
+		var msgs []string
+		best := candidates[0]
+		for _, c := range candidates {
+			msgs = append(msgs, fmt.Sprintf("about %s needed in %s, %s free", humanBytes(need(c)), c, humanBytes(freeBytes(c))))
+			if freeBytes(c) > freeBytes(best) {
+				best = c
+			}
+		}
+		msg := "not enough disk space: " + strings.Join(msgs, "; ")
+		if !ignore {
+			return "", fmt.Errorf("%s (use --temp-dir to choose another location, or --ignore-storage-limit to try anyway)", msg)
+		}
+		fmt.Fprintf(os.Stderr, "warning: %s; continuing because of --ignore-storage-limit\n", msg)
+		chosen = best
+	}
+
+	if sameDisk(chosen, outDir) {
+		fmt.Fprintf(os.Stderr, "disk: about %s needed, %s free in %s\n", humanBytes(peak), humanBytes(freeBytes(chosen)), chosen)
+		return chosen, nil
 	}
 	if outFree := freeBytes(outDir); outFree >= 0 && outFree < outNeed {
-		return fmt.Errorf("not enough disk space for the output: about %s needed in %s, %s free",
-			humanBytes(outNeed), outDir, humanBytes(outFree))
+		msg := fmt.Sprintf("not enough disk space for the output: about %s needed in %s, %s free", humanBytes(outNeed), outDir, humanBytes(outFree))
+		if !ignore {
+			return "", fmt.Errorf("%s (use --ignore-storage-limit to try anyway)", msg)
+		}
+		fmt.Fprintf(os.Stderr, "warning: %s; continuing because of --ignore-storage-limit\n", msg)
 	}
 	fmt.Fprintf(os.Stderr, "disk: about %s needed in %s (%s free), %s for the output\n",
-		humanBytes(tempNeed), dir, humanBytes(free), humanBytes(outNeed))
-	return nil
+		humanBytes(tempNeed), chosen, humanBytes(freeBytes(chosen)), humanBytes(outNeed))
+	return chosen, nil
 }
 
 func humanBytes(n int64) string {
 	const gb = 1 << 30
+	if n < 0 {
+		return "unknown"
+	}
 	return fmt.Sprintf("%.1f GB", float64(n)/gb)
 }
 
-func makeTempDir(parent string) (string, func(), error) {
-	dir, err := os.MkdirTemp(parent, "mmg-create-")
-	if err != nil {
-		return "", nil, err
+// removeAll deletes dir, trying again a few times: worker goroutines that are
+// still running when an interrupt arrives can add a file while it is being emptied.
+func removeAll(dir string) {
+	for i := 0; i < 10; i++ {
+		os.RemoveAll(dir)
+		if _, err := os.Stat(dir); err != nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	return dir, func() { os.RemoveAll(dir) }, nil
+	fmt.Fprintf(os.Stderr, "warning: could not remove temporary files in %s\n", dir)
+}
+
+// removeOutput deletes a half-written output file and the SQLite files beside it.
+func removeOutput(path string) {
+	for _, suffix := range []string{"", "-journal", "-wal", "-shm"} {
+		os.Remove(path + suffix)
+	}
 }
 
 // kindTables turns the layer and class settings into per-kind enabled flags and

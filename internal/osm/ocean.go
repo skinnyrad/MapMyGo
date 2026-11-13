@@ -35,7 +35,7 @@ import (
 //
 // Coordinates are read as degrees or as Web Mercator metres.
 func (d *Data) ReadOcean(path string, st *progress.Stage) (int, error) {
-	shpPath, cleanup, err := locateShapefile(path)
+	shpPath, cleanup, err := locateShapefile(path, d.Dir)
 	if err != nil {
 		return 0, err
 	}
@@ -257,7 +257,7 @@ func signedArea(r []orb.Point) float64 {
 
 // locateShapefile returns the path of a .shp file, extracting it from a zip
 // when needed. The returned cleanup removes any temporary files.
-func locateShapefile(path string) (string, func(), error) {
+func locateShapefile(path, parent string) (string, func(), error) {
 	if strings.HasSuffix(strings.ToLower(path), ".shp") {
 		return path, func() {}, nil
 	}
@@ -267,7 +267,7 @@ func locateShapefile(path string) (string, func(), error) {
 	}
 	defer zr.Close()
 
-	dir, err := os.MkdirTemp("", "mmg-ocean-")
+	dir, err := os.MkdirTemp(parent, "mmg-ocean-")
 	if err != nil {
 		return "", nil, err
 	}
