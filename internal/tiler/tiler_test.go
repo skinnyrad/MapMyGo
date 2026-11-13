@@ -23,8 +23,10 @@ type testFeature struct {
 func (s sliceSource) Len() int                { return len(s.feats) }
 func (s sliceSource) Kind(i int) uint8        { return s.feats[i].kind }
 func (s sliceSource) Attr(i int) uint8        { return 0 }
+func (s sliceSource) AreaZoom(i int) int      { return 0 }
 func (s sliceSource) Geom(i int) orb.Geometry { return s.feats[i].geom }
 func (s sliceSource) Name(i int) string       { return "" }
+func (s sliceSource) Extras(i int) []byte     { return nil }
 func (s sliceSource) Box(i int) [4]float32 {
 	b := s.feats[i].geom.Bound()
 	return [4]float32{float32(b.Min[0]), float32(b.Min[1]), float32(b.Max[0]), float32(b.Max[1])}

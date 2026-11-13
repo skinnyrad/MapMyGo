@@ -5,6 +5,7 @@ package tiler
 
 import (
 	"math"
+	"strings"
 
 	"github.com/paulmach/orb"
 	"github.com/paulmach/orb/clip"
@@ -22,7 +23,7 @@ func refEncodeTile(src Source, z, tx, ty int, idx []uint32) ([]byte, error) {
 	scale := math.Ldexp(1, z)
 	ox, oy := float64(tx), float64(ty)
 	bound := orb.Bound{Min: orb.Point{-buffer, -buffer}, Max: orb.Point{extent + buffer, extent + buffer}}
-	simp := simplify.DouglasPeucker(simplifyTolerance)
+	minA := minAreaAt(z)
 
 	layers := map[string]*mvt.Layer{}
 	for _, i := range idx {
@@ -42,14 +43,17 @@ func refEncodeTile(src Source, z, tx, ty int, idx []uint32) ([]byte, error) {
 			if g == nil {
 				continue
 			}
-			g = dropDegenerate(simp.Simplify(g))
+			if tolSqAt(k, z) > 0 {
+				g = simplifyKeepingSmall(g, kindTolerance[k])
+			}
+			g = dropDegenerate(g, minA)
 			if g == nil {
 				continue
 			}
 		}
 
 		feat := geojson.NewFeature(g)
-		feat.Properties = properties(src, int(i), k)
+		feat.Properties = properties(src, int(i), k, z)
 
 		l := layers[kind.Layer]
 		if l == nil {
@@ -72,34 +76,75 @@ func refEncodeTile(src Source, z, tx, ty int, idx []uint32) ([]byte, error) {
 	return raw, nil
 }
 
-// classProps holds the properties shared by every feature of a kind that has
-// only a class. Encoding only reads them, so they can be shared between tiles.
-var classProps = func() []geojson.Properties {
-	out := make([]geojson.Properties, len(classify.Kinds))
-	for i, k := range classify.Kinds {
-		out[i] = geojson.Properties{"class": k.Class}
-	}
-	return out
-}()
-
-// properties returns the properties of feature i, which has kind k.
-func properties(src Source, i int, k uint8) geojson.Properties {
+// properties returns the properties of feature i, which has kind k, in a tile of
+// zoom z. The test sources carry no extras, so only the attributes a layer writes
+// by default appear, written out here from the profile, not from the encoder's tables.
+func properties(src Source, i int, k uint8, z int) geojson.Properties {
 	kind := classify.Kinds[k]
 	attr := src.Attr(i)
 	name := src.Name(i)
-	if (kind.Layer != "boundary" || attr == 0) && name == "" {
-		return classProps[k]
-	}
 	props := geojson.Properties{"class": kind.Class}
-	if kind.Layer == "boundary" && attr > 0 {
-		props["admin_level"] = int64(attr)
+	if kind.Layer == "housenumber" {
+		delete(props, "class") // an address has only its number
+	}
+	if kind.Layer == "boundary" {
+		delete(props, "class") // a boundary has its admin_level and disputed flag only
+		props["disputed"] = int64(0)
+		if attr > 0 {
+			props["admin_level"] = int64(attr)
+		}
 	}
 	if name != "" {
 		if kind.Layer == "housenumber" {
 			props["housenumber"] = name
 		} else {
 			props["name"] = name
+			props["name:latin"] = name // tilemaker writes the name under this key too
 		}
+	}
+	switch kind.Layer {
+	case "transportation":
+		if strings.HasSuffix(kind.Value, "_link") {
+			props["ramp"] = int64(1)
+		}
+		switch kind.Class {
+		case "minor", "path":
+			props["subclass"] = kind.Value
+		case "rail", "transit":
+			sub := kind.Value
+			if sub == "" || sub == "rail_main" || sub == "rail_service" {
+				sub = "rail"
+			}
+			props["subclass"] = sub
+		}
+		if z >= 9 {
+			props["layer"] = int64(0)
+			if kind.Class != "rail" && kind.Class != "transit" && kind.Class != "ferry" {
+				props["toll"] = false
+			}
+		}
+	case "poi":
+		if kind.Class == "" { // a named building or area: no class, a rank by what it is
+			delete(props, "class")
+			props["rank"] = int64(6)
+			if kind.Value == "building_name" {
+				props["rank"] = int64(25)
+			}
+			break
+		}
+		props["layer"] = int64(0)
+		props["indoor"] = false
+	case "mountain_peak":
+		props["rank"] = int64(1)
+	case "park":
+		if kind.Class == "protected_area" { // no protection title in the test sources: no class
+			delete(props, "class")
+		}
+	case "waterway":
+		props["intermittent"] = int64(0)
+	case "building":
+		props["render_height"] = 3.66
+		props["render_min_height"] = int64(0)
 	}
 	return props
 }
@@ -150,7 +195,7 @@ func project(g orb.Geometry, ox, oy, scale float64) orb.Geometry {
 
 // dropDegenerate removes lines with fewer than two points and polygons that are
 // too small or whose rings collapsed. It returns nil when nothing is left.
-func dropDegenerate(g orb.Geometry) orb.Geometry {
+func dropDegenerate(g orb.Geometry, minA float64) orb.Geometry {
 	switch v := g.(type) {
 	case orb.LineString:
 		if len(v) < 2 {
@@ -158,14 +203,14 @@ func dropDegenerate(g orb.Geometry) orb.Geometry {
 		}
 		return v
 	case orb.Polygon:
-		if p := cleanPolygon(v); p != nil {
+		if p := cleanPolygon(v, minA); p != nil {
 			return p
 		}
 		return nil
 	case orb.MultiPolygon:
 		var out orb.MultiPolygon
 		for _, p := range v {
-			if cp := cleanPolygon(p); cp != nil {
+			if cp := cleanPolygon(p, minA); cp != nil {
 				out = append(out, cp)
 			}
 		}
@@ -177,11 +222,11 @@ func dropDegenerate(g orb.Geometry) orb.Geometry {
 	return g
 }
 
-func cleanPolygon(p orb.Polygon) orb.Polygon {
+func cleanPolygon(p orb.Polygon, minA float64) orb.Polygon {
 	if len(p) == 0 || len(p[0]) < 4 {
 		return nil
 	}
-	if planar.Area(orb.Polygon{p[0]}) < minArea {
+	if planar.Area(orb.Polygon{p[0]}) < minA {
 		return nil
 	}
 	var out orb.Polygon
@@ -191,4 +236,30 @@ func cleanPolygon(p orb.Polygon) orb.Polygon {
 		}
 	}
 	return out
+}
+
+// simplifyKeepingSmall simplifies, but a polygon's outer ring that would collapse
+// is simplified again with a tolerance a quarter, then a sixteenth, as large, and
+// then not at all: the reference of the encoder's simplifyOuter.
+func simplifyKeepingSmall(g orb.Geometry, tol float64) orb.Geometry {
+	keep := func(p orb.Polygon) orb.Polygon {
+		for _, div := range []float64{1, 4, 16} {
+			out, _ := simplify.DouglasPeucker(tol / div).Simplify(p.Clone()).(orb.Polygon)
+			if len(out) > 0 && len(out[0]) >= 4 {
+				return out
+			}
+		}
+		return p
+	}
+	switch v := g.(type) {
+	case orb.Polygon:
+		return keep(v)
+	case orb.MultiPolygon:
+		var out orb.MultiPolygon
+		for _, p := range v {
+			out = append(out, keep(p))
+		}
+		return out
+	}
+	return simplify.DouglasPeucker(tol).Simplify(g)
 }

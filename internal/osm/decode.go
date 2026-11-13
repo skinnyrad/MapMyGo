@@ -22,19 +22,36 @@ type nodeRec struct {
 type nodeBlock struct {
 	nodes  []nodeRec
 	points []pointFeature
-	names  []byte // point names; pointFeature.NameOff indexes into this
+	extras []byte // classify.AppendExtras blobs; pointFeature.Extra is an offset into this, 1 based
 	// bounds in degrees * 1e7: minLon, minLat, maxLon, maxLat
 	bounds    [4]int32
 	hasBounds bool
 }
 
 type wayBlock struct {
-	ways []wayRec // RefStart is relative to refs
-	refs []byte   // node ids, 8 bytes each, little endian
+	ways   []wayRec   // RefStart is relative to refs, Extra to extras (1 based)
+	refs   []byte     // node ids, 8 bytes each, little endian
+	extras []byte     // classify.AppendExtras blobs, back to back
+	labels []labelRec // Extra is relative like the ways'
+	bounds []boundaryRec
 }
 
 type relBlock struct {
-	rels []relRec
+	rels  []relRec
+	admin []adminRec
+}
+
+// adminRec says a way is part of an administrative boundary relation of a level.
+type adminRec struct {
+	Way   int64
+	Level uint8
+}
+
+// boundaryRec is a way that is drawn as an administrative boundary line.
+type boundaryRec struct {
+	ID       int64
+	Level    uint8
+	Disputed bool
 }
 
 // Workers decode into large per-block buffers that the merge step consumes and
@@ -77,6 +94,7 @@ var errCorrupt = errors.New("corrupt element data")
 type scratch struct {
 	a, b, c, d []uint64
 	tags       map[string]string
+	matches    []classify.Match
 	nodes      *nodeSet // for resolving way nodes while reading them; nil to store ids
 }
 
@@ -258,28 +276,27 @@ func (nb *nodeBlock) add(id int64, lat, lon int32) {
 	nb.bounds[3] = max(nb.bounds[3], lat)
 }
 
-// point records a tagged node as a point feature when it is classified.
+// point records a tagged node as one point feature for each kind it is written
+// as (see classify.ClassifyAll). The kinds share one blob of extras.
 func (nb *nodeBlock) point(tags map[string]string, lat, lon int32) {
-	m, ok := classify.Classify(tags, classify.Point)
-	if !ok {
+	ms := classify.ClassifyAll(tags, classify.Point)
+	if len(ms) == 0 {
 		return
 	}
 	p := feature.LonLatToWorld(float64(lon)/1e7, float64(lat)/1e7)
-	name := pointName(tags)
-	if len(name) > 65535 {
-		name = name[:65535]
+	var off uint32
+	if ex, ok := classify.AppendExtras(nb.extras, tags, classify.Point); ok {
+		off = uint32(len(nb.extras)) + 1
+		nb.extras = ex
 	}
-	nb.points = append(nb.points, pointFeature{
-		X: float32(p[0]), Y: float32(p[1]),
-		NameOff: uint32(len(nb.names)), NameLen: uint16(len(name)),
-		Kind: m.Kind, Attr: m.Attr,
-	})
-	nb.names = append(nb.names, name...)
+	for _, m := range ms {
+		nb.points = append(nb.points, pointFeature{X: fixX(p[0]), Y: fixY(p[1]), Extra: off, Kind: m.Kind, Attr: m.Attr})
+	}
 }
 
 // decodeWays reads every way in the block. member reports whether a multipolygon
 // uses the way.
-func (s *scratch) decodeWays(pb *primBlock, member func(int64) bool) (*wayBlock, error) {
+func (s *scratch) decodeWays(pb *primBlock, member func(int64) bool, admin func(int64) uint8) (*wayBlock, error) {
 	out := &wayBlock{refs: getRefBuf()}
 	var refCount uint64
 	for _, g := range pb.groups {
@@ -295,7 +312,7 @@ func (s *scratch) decodeWays(pb *primBlock, member func(int64) bool) (*wayBlock,
 			if field != 3 || wt != 2 {
 				continue
 			}
-			if err := s.decodeWay(pb, val, member, out, &refCount); err != nil {
+			if err := s.decodeWay(pb, val, member, admin, out, &refCount); err != nil {
 				return nil, err
 			}
 		}
@@ -303,7 +320,7 @@ func (s *scratch) decodeWays(pb *primBlock, member func(int64) bool) (*wayBlock,
 	return out, nil
 }
 
-func (s *scratch) decodeWay(pb *primBlock, data []byte, member func(int64) bool, out *wayBlock, refCount *uint64) error {
+func (s *scratch) decodeWay(pb *primBlock, data []byte, member func(int64) bool, admin func(int64) uint8, out *wayBlock, refCount *uint64) error {
 	var id int64
 	var version int32
 	var keys, vals, refs []byte
@@ -344,16 +361,61 @@ func (s *scratch) decodeWay(pb *primBlock, data []byte, member func(int64) bool,
 	}
 	closed := n >= 4 && first == last
 
-	rec := wayRec{ID: id, Version: version, Kind: NoKind}
+	rec := wayRec{ID: id, Version: uint16(min(version, math.MaxUint16)), Kind: NoKind, Kind2: NoKind}
 	isMember := member(id)
-	if m, ok := classify.Classify(s.tags, classify.Line); ok {
-		rec.Kind, rec.Attr = m.Kind, m.Attr
-	} else if closed && !isMember {
-		if m, ok := classify.Classify(s.tags, classify.Area); ok {
-			rec.Kind, rec.Attr, rec.Area = m.Kind, m.Attr, true
+	// A way is drawn as a line, and as a polygon too when it is closed, and as each
+	// polygon kind it has (a library is a building and a landuse); at most two
+	// things are kept. It can also have point kinds, drawn at the centre of its
+	// polygon.
+	s.matches = classify.AppendAll(s.matches[:0], s.tags, classify.Line)
+	pointsFrom := s.matches
+	var drawn []classify.Match
+	for _, m := range s.matches {
+		if classify.Kinds[m.Kind].Geom != classify.Point {
+			drawn = append(drawn, m)
 		}
 	}
-	if rec.Kind == NoKind && !isMember {
+	if closed {
+		areas := classify.AppendAll(nil, s.tags, classify.Area)
+		pointsFrom = areas        // the polygon's point kinds include the line's
+		for _, m := range areas { // tagged ways of relations are drawn too, as tilemaker does
+			if classify.Kinds[m.Kind].Geom == classify.Area {
+				drawn = append(drawn, m)
+			}
+		}
+	}
+	var labels []classify.Match
+	for _, m := range pointsFrom {
+		if classify.Kinds[m.Kind].Geom == classify.Point {
+			labels = append(labels, m)
+		}
+	}
+	if len(drawn) > 0 {
+		rec.Kind = drawn[0].Kind
+		if classify.Kinds[rec.Kind].Geom == classify.Area {
+			rec.flags = flagArea
+		}
+	}
+	if len(drawn) > 1 {
+		rec.Kind2 = drawn[1].Kind
+	}
+	// An administrative boundary is a line of its own, whatever else the way is: it
+	// is part of an administrative relation, or tagged so itself. Tilemaker takes the
+	// lowest admin_level of them, and leaves out the maritime ones.
+	level := admin(id)
+	if s.tags["boundary"] == "administrative" {
+		if own := classify.AdminLevel(s.tags["admin_level"]); level == 0 || own < level {
+			level = own
+		}
+		if level == 0 {
+			level = 1 // admin_level=0 is a country-wide level: keep it a boundary
+		}
+	}
+	isBoundary := level > 0 && s.tags["maritime"] != "yes"
+	if isBoundary {
+		out.bounds = append(out.bounds, boundaryRec{ID: id, Level: level, Disputed: s.tags["disputed"] == "yes"})
+	}
+	if rec.Kind == NoKind && !isMember && len(labels) == 0 && !isBoundary {
 		return nil
 	}
 
@@ -361,7 +423,26 @@ func (s *scratch) decodeWay(pb *primBlock, data []byte, member func(int64) bool,
 	// world positions now; otherwise the ids are kept for Resolve to join later.
 	rec.RefStart = *refCount
 	rec.RefCount = uint32(n)
-	rec.Member = isMember
+	if isMember {
+		rec.flags |= flagMember
+	}
+	if len(labels) > 0 || isBoundary {
+		rec.flags |= flagLabel
+	}
+	if rec.Kind != NoKind || len(labels) > 0 {
+		geom := classify.Line
+		if rec.isArea() {
+			geom = classify.Area
+		}
+		at := len(out.extras)
+		if ex, ok := classify.AppendExtras(out.extras, s.tags, geom); ok {
+			out.extras = ex
+			rec.Extra = uint32(at) + 1
+		}
+	}
+	for _, m := range labels {
+		out.labels = append(out.labels, labelRec{ID: id, Kind: m.Kind, Attr: m.Attr, Extra: rec.Extra})
+	}
 	var ref int64
 	for _, d := range s.c {
 		ref += zigzag(d)
@@ -460,8 +541,35 @@ func (s *scratch) decodeRelation(pb *primBlock, data []byte, out *relBlock) erro
 	if t := s.tags["type"]; t != "multipolygon" && t != "boundary" {
 		return nil
 	}
-	m, ok := classify.Classify(s.tags, classify.Area)
-	if !ok {
+	if s.tags["type"] == "boundary" && s.tags["boundary"] == "administrative" {
+		// Its ways are boundary lines; the level is the relation's own.
+		level := classify.AdminLevel(s.tags["admin_level"])
+		var ok4, ok5 bool
+		s.b, ok4 = appendVarints(s.b[:0], memids)
+		s.c, ok5 = appendVarints(s.c[:0], types)
+		if !ok4 || !ok5 || len(s.b) != len(s.c) {
+			return errCorrupt
+		}
+		var mem int64
+		for i := range s.b {
+			mem += zigzag(s.b[i])
+			if s.c[i] == 1 {
+				out.admin = append(out.admin, adminRec{Way: mem, Level: level})
+			}
+		}
+	}
+	r := relRec{ID: id, Version: version, Kind: NoKind}
+	for _, m := range classify.ClassifyAll(s.tags, classify.Area) {
+		switch g := classify.Kinds[m.Kind].Geom; {
+		case g == classify.Point:
+			r.Labels = append(r.Labels, m)
+		case r.Kind == NoKind:
+			r.Kind, r.Attr = m.Kind, m.Attr
+		default:
+			r.More = append(r.More, m)
+		}
+	}
+	if r.Kind == NoKind && len(r.Labels) == 0 {
 		return nil
 	}
 	var ok3, ok4, ok5 bool
@@ -471,7 +579,9 @@ func (s *scratch) decodeRelation(pb *primBlock, data []byte, out *relBlock) erro
 	if !ok3 || !ok4 || !ok5 || len(s.a) != len(s.b) || len(s.a) != len(s.c) {
 		return errCorrupt
 	}
-	r := relRec{ID: id, Version: version, Kind: m.Kind, Attr: m.Attr}
+	if ex, ok := classify.AppendExtras(nil, s.tags, classify.Area); ok {
+		r.Extras = ex
+	}
 	var mem int64
 	for i := range s.b {
 		mem += zigzag(s.b[i])
@@ -492,4 +602,14 @@ func (s *scratch) decodeRelation(pb *primBlock, data []byte, out *relBlock) erro
 		out.rels = append(out.rels, r)
 	}
 	return nil
+}
+
+// hasGeom reports whether any match is a kind drawn with the given geometry.
+func hasGeom(ms []classify.Match, g classify.Geometry) bool {
+	for _, m := range ms {
+		if classify.Kinds[m.Kind].Geom == g {
+			return true
+		}
+	}
+	return false
 }

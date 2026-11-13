@@ -154,7 +154,7 @@ func Run(opts Options) error {
 	}
 	st.Finish()
 
-	enabled, minZoom := kindTables(cfg)
+	enabled, minZoom, floor, area := kindOptions(cfg)
 	db, err := mbtiles.CreateBulk(cfg.Output)
 	if err != nil {
 		return err
@@ -182,6 +182,8 @@ func Run(opts Options) error {
 		Workers:     workers,
 		KindEnabled: enabled,
 		KindMinZoom: minZoom,
+		KindFloor:   floor,
+		KindArea:    area,
 		StartStage: func(total int64) *progress.Stage {
 			return progress.Start("writing tiles", "jobs", total)
 		},
@@ -309,20 +311,25 @@ func makeTempDir(parent string) (string, func(), error) {
 	return dir, func() { os.RemoveAll(dir) }, nil
 }
 
-// kindTables turns the layer settings into per-kind enabled flags and minimum zooms.
-// A kind's minimum zoom is the larger of its default and its layer's setting.
+// kindTables turns the layer and class settings into per-kind enabled flags and
+// minimum zooms, indexed like classify.Kinds.
 func kindTables(cfg config.Config) ([]bool, []int) {
-	enabled := make([]bool, len(classify.Kinds))
-	minZoom := make([]int, len(classify.Kinds))
-	for i, k := range classify.Kinds {
-		l, ok := cfg.Layers[k.Layer]
-		enabled[i] = !ok || l.Enabled
-		minZoom[i] = k.MinZoom
-		if ok && l.MinZoom > minZoom[i] {
-			minZoom[i] = l.MinZoom
-		}
-	}
+	enabled, minZoom, _, _ := kindOptions(cfg)
 	return enabled, minZoom
+}
+
+// kindOptions returns everything the tiler needs to know about each kind, indexed
+// like classify.Kinds: whether it is drawn, the zoom it starts at, the zoom its
+// layer starts at, and the area rule in force for it.
+func kindOptions(cfg config.Config) (enabled []bool, minZoom, floor []int, area []classify.AreaRule) {
+	n := len(classify.Kinds)
+	enabled, minZoom, floor, area = make([]bool, n), make([]int, n), make([]int, n), make([]classify.AreaRule, n)
+	for i, k := range classify.Kinds {
+		minZoom[i], enabled[i] = cfg.ClassZoom(k)
+		floor[i] = cfg.LayerFloor(k)
+		area[i] = cfg.AreaRule(k)
+	}
+	return enabled, minZoom, floor, area
 }
 
 // metadata builds the MBTiles metadata, including the vector_layers list that

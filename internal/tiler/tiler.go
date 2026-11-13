@@ -26,14 +26,14 @@ import (
 	"mapmygo/internal/progress"
 )
 
+// gzipLevel is the compression level of tiles.
+const gzipLevel = 3
+
 const (
 	extent = mvt.DefaultExtent // 4096
-	// buffer keeps geometry slightly outside each tile so lines and fills meet at the edges.
-	buffer = 128
-	// simplifyTolerance removes detail below about half a 256px pixel.
-	simplifyTolerance = 8.0
-	// minArea drops polygons smaller than about a quarter of a 256px pixel.
-	minArea = 64.0
+	// buffer keeps geometry slightly outside each tile so lines and fills meet at the
+	// edges: tilemaker's margin of a two hundredth of the tile, 20 units.
+	buffer = extent / 200.0
 
 	// maxBucketZoom is the finest grid of jobs. Features are listed per bucket at
 	// this zoom, and each bucket is one unit of parallel work for all finer zooms.
@@ -49,7 +49,12 @@ type Source interface {
 	Box(i int) [4]float32 // world coordinates: minX, minY, maxX, maxY
 	Kind(i int) uint8     // index into classify.Kinds; values out of range are skipped
 	Attr(i int) uint8
-	Name(i int) string       // "" when the feature has no name
+	// AreaZoom is the zoom the size of polygon i gives it (see classify.AreaZoom),
+	// or 0 when its kind has no area rule.
+	AreaZoom(i int) int
+	Name(i int) string // "" when the feature has no name
+	// Extras is the classify.AppendExtras blob of names and attributes, or nil.
+	Extras(i int) []byte
 	Geom(i int) orb.Geometry // world coordinates; nil when unusable
 }
 
@@ -60,6 +65,11 @@ type Options struct {
 	// KindEnabled and KindMinZoom are indexed like classify.Kinds.
 	KindEnabled []bool
 	KindMinZoom []int
+	// KindFloor is the minimum zoom of each kind's layer, and KindArea the area
+	// rule in force for each kind: NoArea, or its rule when its layer has the rule
+	// switched on. Both are optional; without them the kind's zoom alone is used.
+	KindFloor []int
+	KindArea  []classify.AreaRule
 	// StartStage is called once with the total work (feature-tile pairs) so the
 	// caller can start a progress stage. It may be nil.
 	StartStage func(total int64) *progress.Stage
@@ -97,10 +107,11 @@ func Generate(src Source, opts Options, emit func(Tile) error) (Stats, error) {
 		return Stats{}, nil
 	}
 
+	vis := opts.visibility()
 	eligible := make([]bool, src.Len())
 	for i := range eligible {
 		k := src.Kind(i)
-		eligible[i] = int(k) < len(classify.Kinds) && opts.KindEnabled[k] && opts.KindMinZoom[k] <= opts.MaxZoom
+		eligible[i] = int(k) < len(classify.Kinds) && opts.KindEnabled[k] && vis.minZoom(src, uint32(i)) <= opts.MaxZoom
 	}
 
 	// Features for zooms below the bucket zoom, and features for each bucket.
@@ -113,8 +124,7 @@ func Generate(src Source, opts Options, emit func(Tile) error) (Stats, error) {
 		if !eligible[i] {
 			continue
 		}
-		k := src.Kind(i)
-		if opts.MinZoom < bz && opts.KindMinZoom[k] <= rootMax {
+		if opts.MinZoom < bz && vis.minZoom(src, uint32(i)) <= rootMax {
 			rootList = append(rootList, uint32(i))
 		}
 		b := src.Box(i)
@@ -138,6 +148,7 @@ func Generate(src Source, opts Options, emit func(Tile) error) (Stats, error) {
 	workers := make([]*worker, opts.Workers)
 	for i := range workers {
 		workers[i] = &worker{enc: newEncoder(), comp: newCompressor()}
+		workers[i].enc.vis = vis
 	}
 
 	results := make(chan []Tile, opts.Workers*2)
@@ -237,7 +248,7 @@ func runJob(w *worker, src Source, opts Options, j work) ([]Tile, int64, error) 
 	enc, comp := w.enc, w.comp
 	src = newGeomCache(src, j.clip)
 	for z := j.zlo; z <= j.zhi; z++ {
-		g := groupTiles(src, z, j.list, j.tilesAt(z), opts.KindMinZoom)
+		g := groupTiles(src, z, j.list, j.tilesAt(z), opts.visibility())
 		total += int64(len(g.ids))
 		h := g.r.height()
 		for t := 0; t+1 < len(g.start); t++ {
@@ -297,9 +308,10 @@ const (
 
 func newCompressor() *compressor {
 	// Creating a gzip writer allocates about a megabyte of compressor state, so
-	// there is one per worker. The fastest level is used: tile encoding is
-	// CPU-bound and its output is only slightly larger than the default level's.
-	zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	// there is one per worker. Level 3 is the knee of the curve on real tiles
+	// (measured): 10% smaller than the fastest level for about a third more time,
+	// where level 6 is only 1.6% smaller again for twice the time.
+	zw, _ := gzip.NewWriterLevel(io.Discard, gzipLevel)
 	return &compressor{zw: zw, tiny: map[string][]byte{}}
 }
 

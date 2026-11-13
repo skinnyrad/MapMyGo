@@ -130,12 +130,12 @@ func TestGroupTilesMatchesNaive(t *testing.T) {
 		scale := math.Ldexp(1, z)
 		// A block that cuts through the features, so clamping is exercised.
 		r := rect{int(0.3*scale) + 1, int(0.3*scale) + 9, int(0.4*scale) - 2, int(0.4*scale) + 7}
-		g := groupTiles(src, z, list, r, minZ)
+		g := groupTiles(src, z, list, r, visibility{kindMin: minZ})
 
 		want := map[[2]int][]uint32{}
 		unit := scale * extent
 		for _, i := range list {
-			if !wanted(src, minZ, i, z, unit) {
+			if !wanted(src, visibility{kindMin: minZ}, i, z, unit) {
 				continue
 			}
 			x0, x1, y0, y1 := tileRange(src.Box(int(i)), z, int(scale)-1)
@@ -177,29 +177,32 @@ func TestWantedOnlyDropsPolygonsThatCannotSurvive(t *testing.T) {
 			line = uint8(i)
 		}
 	}
-	z := 10
+	z := 6 // the float32 margin is a fraction of a unit here, under degenerateArea
 	unit := math.Ldexp(1, z) * extent
-	tiny := 3 / unit // 3 tile units across: area 9 < 64
+	tiny := 0.0      // a point-sized polygon: its box, with the margin, is under degenerateArea
 	big := 20 / unit // 20 units across: area 400
 	mk := func(kind uint8, d float64) attrSource {
 		g := orb.Polygon{{{0.3, 0.4}, {0.3 + d, 0.4}, {0.3 + d, 0.4 + d}, {0.3, 0.4 + d}, {0.3, 0.4}}}
 		return attrSource{kinds: []uint8{kind}, attrs: []uint8{0}, names: []string{""}, geoms: []orb.Geometry{g}}
 	}
 	_, minZ := allKinds()
-	if wanted(mk(area, tiny), minZ, 0, z, unit) {
-		t.Error("a 3-unit polygon should be skipped")
+	if wanted(mk(area, tiny), visibility{kindMin: minZ}, 0, z, unit) {
+		t.Error("a point-sized polygon should be skipped")
 	}
-	if !wanted(mk(area, big), minZ, 0, z, unit) {
+	if !wanted(mk(area, big), visibility{kindMin: minZ}, 0, z, unit) {
 		t.Error("a 20-unit polygon must be kept")
 	}
 	// A line of the same size is still drawn: only polygons have a minimum area.
-	if !wanted(mk(line, tiny), minZ, 0, z, unit) {
+	if !wanted(mk(line, tiny), visibility{kindMin: minZ}, 0, z, unit) {
 		t.Error("a short line must be kept")
 	}
 	// A polygon right at the limit is kept: the margin only ever keeps more.
-	edge := math.Sqrt(minArea) / unit
-	if !wanted(mk(area, edge), minZ, 0, z, unit) {
-		t.Error("a polygon exactly at minArea must be kept")
+	edge := math.Sqrt(degenerateArea) / unit
+	if !wanted(mk(area, edge), visibility{kindMin: minZ}, 0, z, unit) {
+		t.Error("a polygon exactly at the minimum area must be kept")
+	}
+	if !wanted(mk(area, 3/unit), visibility{kindMin: minZ}, 0, z, unit) {
+		t.Error("a 3-unit polygon must be kept: small polygons are not dropped")
 	}
 }
 

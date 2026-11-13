@@ -15,16 +15,30 @@ import (
 
 // attrSource is a Source with per-feature attributes and names.
 type attrSource struct {
-	kinds []uint8
-	attrs []uint8
-	names []string
-	geoms []orb.Geometry
+	kinds  []uint8
+	attrs  []uint8
+	names  []string
+	geoms  []orb.Geometry
+	areas  []uint8  // area zooms, by feature; shorter means 0 for the rest
+	extras [][]byte // by feature; shorter means none for the rest
 }
 
-func (s attrSource) Len() int                { return len(s.geoms) }
-func (s attrSource) Kind(i int) uint8        { return s.kinds[i] }
-func (s attrSource) Attr(i int) uint8        { return s.attrs[i] }
-func (s attrSource) Name(i int) string       { return s.names[i] }
+func (s attrSource) Len() int         { return len(s.geoms) }
+func (s attrSource) Kind(i int) uint8 { return s.kinds[i] }
+func (s attrSource) Attr(i int) uint8 { return s.attrs[i] }
+func (s attrSource) AreaZoom(i int) int {
+	if i < len(s.areas) {
+		return int(s.areas[i])
+	}
+	return 0
+}
+func (s attrSource) Name(i int) string { return s.names[i] }
+func (s attrSource) Extras(i int) []byte {
+	if i < len(s.extras) {
+		return s.extras[i]
+	}
+	return nil
+}
 func (s attrSource) Geom(i int) orb.Geometry { return s.geoms[i] }
 func (s attrSource) Box(i int) [4]float32 {
 	b := s.geoms[i].Bound()
@@ -110,13 +124,23 @@ func canon(t *testing.T, raw []byte) map[string][]any {
 			t.Errorf("layer %s extent=%d version=%d", l.Name, l.Extent, l.Version)
 		}
 		for _, f := range l.Features {
-			out[l.Name] = append(out[l.Name], [2]any{f.Geometry, map[string]any(f.Properties)})
+			props := map[string]any(f.Properties)
+			if len(props) == 0 {
+				props = nil // a feature without tags: the decoder gives nil or an empty set
+			}
+			out[l.Name] = append(out[l.Name], [2]any{f.Geometry, props})
 		}
 	}
 	return out
 }
 
 func TestEncoderMatchesReference(t *testing.T) {
+	// The reference writes one feature per way. Merging lines changes which
+	// feature owns a vertex, not which vertices there are (merge_test.go checks
+	// that), so compare feature by feature with merging off.
+	oldCombine, oldPoints := combineLinesBelow, combinePoints
+	combineLinesBelow, combinePoints = 0, false
+	defer func() { combineLinesBelow, combinePoints = oldCombine, oldPoints }()
 	src := randomSource(1, 400)
 	idx := make([]uint32, src.Len())
 	for i := range idx {

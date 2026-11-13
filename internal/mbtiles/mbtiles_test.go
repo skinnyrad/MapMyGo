@@ -67,3 +67,20 @@ func TestFinishReportsDuplicates(t *testing.T) {
 		t.Fatal("expected Finish to fail on a duplicate tile")
 	}
 }
+
+func TestNewFilesUseSmallPages(t *testing.T) {
+	for name, mk := range map[string]func(string) (*DB, error){"create": Create, "bulk": CreateBulk} {
+		db, err := mk(filepath.Join(t.TempDir(), name+".mbtiles"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		if err := db.db.QueryRow("PRAGMA page_size").Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != pageSize {
+			t.Errorf("%s: page size %d, want %d", name, got, pageSize)
+		}
+		db.Close()
+	}
+}

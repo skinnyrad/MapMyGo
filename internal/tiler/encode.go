@@ -33,18 +33,8 @@ func init() {
 		}
 		kindSlot[i] = s
 	}
+	initAttrs()
 }
-
-// Property keys, in the sorted order they are written for each feature.
-const (
-	keyAdminLevel = iota
-	keyClass
-	keyHouseNumber // "housenumber"
-	keyName
-	numKeys
-)
-
-var keyNames = [numKeys]string{"admin_level", "class", "housenumber", "name"}
 
 // layerBuf collects the encoded features of one layer in one tile.
 type layerBuf struct {
@@ -54,8 +44,25 @@ type layerBuf struct {
 	nvals    uint32
 	strVals  map[string]uint32
 	intVals  map[int64]uint32
+	dblVals  map[float64]uint32
+	boolVals [2]int32       // value index of false and true; -1 when not used yet
 	keyIndex [numKeys]int32 // -1 when the key is not used yet
 	keyOrder []int          // keys in first-use order
+
+	// Lines that are to be merged, one group per distinct set of attributes.
+	groups   []lineGroup
+	nGroups  int
+	groupIdx map[string]int // encoded tags -> index in groups
+	gkey     []byte
+}
+
+// lineGroup collects every line of a layer that has the same attributes, to be
+// written as a single feature.
+type lineGroup struct {
+	point bool    // a group of points, written as one multipoint
+	tags  []byte  // the encoded tags they share
+	pts   []int32 // x, y of every vertex, in tile units
+	ends  []int32 // for each part, the index in pts/2 after its last vertex
 }
 
 func (l *layerBuf) reset() {
@@ -65,10 +72,43 @@ func (l *layerBuf) reset() {
 	l.nvals = 0
 	clear(l.strVals)
 	clear(l.intVals)
+	clear(l.dblVals)
+	l.boolVals = [2]int32{-1, -1}
 	for i := range l.keyIndex {
 		l.keyIndex[i] = -1
 	}
 	l.keyOrder = l.keyOrder[:0]
+	l.nGroups = 0
+	clear(l.groupIdx)
+}
+
+// group returns the group for lines with the given encoded tags, starting it if
+// there is none yet. The result is valid until the layer is reset.
+func (l *layerBuf) group(tags []byte) *lineGroup { return l.groupOf(tags, false) }
+
+// pointGroup is group for points. The key differs from a line group's with the
+// same tags by a trailing 0xff, which no complete list of varints ends with.
+func (l *layerBuf) pointGroup(tags []byte) *lineGroup { return l.groupOf(tags, true) }
+
+func (l *layerBuf) groupOf(tags []byte, point bool) *lineGroup {
+	key := tags
+	if point {
+		l.gkey = append(append(l.gkey[:0], tags...), 0xff)
+		key = l.gkey
+	}
+	if i, ok := l.groupIdx[string(key)]; ok { // the conversion allocates nothing in a lookup
+		return &l.groups[i]
+	}
+	if l.nGroups == len(l.groups) {
+		l.groups = append(l.groups, lineGroup{})
+	}
+	g := &l.groups[l.nGroups]
+	g.point = point
+	g.tags = append(g.tags[:0], tags...)
+	g.pts, g.ends = g.pts[:0], g.ends[:0]
+	l.groupIdx[string(key)] = l.nGroups
+	l.nGroups++
+	return g
 }
 
 func (l *layerBuf) key(k int) uint32 {
@@ -112,6 +152,43 @@ func (l *layerBuf) intValue(v int64) uint32 {
 	return i
 }
 
+func (l *layerBuf) doubleValue(v float64) uint32 {
+	if i, ok := l.dblVals[v]; ok {
+		return i
+	}
+	i := l.nvals
+	l.nvals++
+	l.dblVals[v] = i
+	// Value.double_value is field 3, a fixed 64 bit number.
+	b := math.Float64bits(v)
+	l.vals = appendTag(l.vals, 4, 2)
+	l.vals = appendVarint(l.vals, 9)
+	l.vals = appendTag(l.vals, 3, 1)
+	for k := 0; k < 8; k++ {
+		l.vals = append(l.vals, byte(b>>(8*k)))
+	}
+	return i
+}
+
+func (l *layerBuf) boolValue(v bool) uint32 {
+	n := 0
+	if v {
+		n = 1
+	}
+	if l.boolVals[n] >= 0 {
+		return uint32(l.boolVals[n])
+	}
+	i := l.nvals
+	l.nvals++
+	l.boolVals[n] = int32(i)
+	// Value.bool_value is field 7.
+	l.vals = appendTag(l.vals, 4, 2)
+	l.vals = appendVarint(l.vals, 2)
+	l.vals = appendTag(l.vals, 7, 0)
+	l.vals = append(l.vals, byte(n))
+	return i
+}
+
 // encoder holds the reusable state for encoding one tile at a time.
 type encoder struct {
 	layers [32]layerBuf
@@ -131,6 +208,14 @@ type encoder struct {
 	ox    float64
 	oy    float64
 	scale float64
+
+	zoom    int        // zoom of the tile being written
+	vis     visibility // which kinds are shown, for the labels; zero in tests that need none
+	closed  bool       // the line being written is closed (a ring), so it gets no label
+	ltags   []byte
+	ring    []orb.Point // scratch for simplifyOuter
+	tolSq   float64     // squared simplification tolerance for the current feature; 0 for none
+	minArea float64     // smallest polygon kept at this zoom
 }
 
 func newEncoder() *encoder {
@@ -141,6 +226,8 @@ func newEncoder() *encoder {
 	for i := range e.layers {
 		e.layers[i].strVals = map[string]uint32{}
 		e.layers[i].intVals = map[int64]uint32{}
+		e.layers[i].dblVals = map[float64]uint32{}
+		e.layers[i].groupIdx = map[string]int{}
 		e.layers[i].reset()
 	}
 	return e
@@ -350,8 +437,6 @@ func (e *encoder) clipRing(in []orb.Point) []orb.Point {
 
 // --- simplification ---
 
-const simplifySq = simplifyTolerance * simplifyTolerance
-
 func distSegSq(a, b, p orb.Point) float64 {
 	x, y := a[0], a[1]
 	dx, dy := b[0]-x, b[1]-y
@@ -368,9 +453,31 @@ func distSegSq(a, b, p orb.Point) float64 {
 	return dx*dx + dy*dy
 }
 
-// simplify runs Douglas-Peucker in place and returns the shortened slice.
+// simplify runs Douglas-Peucker in place with the tolerance of the feature being
+// written, and returns the shortened slice. It does nothing at full detail.
+// simplifyOuter simplifies the outer ring of a polygon, but does not let a small
+// polygon vanish: tilemaker keeps a playground at zoom 11 as a speck, where plain
+// simplification would flatten it to a line. A ring that collapses is simplified
+// again with a finer tolerance, down to none.
+func (e *encoder) simplifyOuter(r []orb.Point) []orb.Point {
+	if e.tolSq == 0 {
+		return r
+	}
+	full := e.tolSq
+	defer func() { e.tolSq = full }()
+	for _, div := range []float64{1, 16, 256} {
+		e.tolSq = full / div
+		// simplify works in place on a copy of the ring, so r is intact for the next try
+		out := e.simplify(append(e.ring[:0], r...))
+		if len(out) >= 4 {
+			return out
+		}
+	}
+	return r
+}
+
 func (e *encoder) simplify(ls []orb.Point) []orb.Point {
-	if len(ls) <= 2 {
+	if len(ls) <= 2 || e.tolSq == 0 {
 		return ls
 	}
 	if cap(e.mask) < len(ls) {
@@ -388,7 +495,7 @@ func (e *encoder) simplify(ls []orb.Point) []orb.Point {
 				maxDist, maxIdx = d, i
 			}
 		}
-		if maxDist > simplifySq {
+		if maxDist > e.tolSq {
 			mask[maxIdx] = 1
 			stack[len(stack)-1] = maxIdx
 			stack = append(stack, maxIdx, end)
@@ -454,33 +561,78 @@ func (e *encoder) layerFor(slot uint8) *layerBuf {
 	return l
 }
 
-// addFeature writes the geometry currently in e.geom as a feature of the given
-// kind. Tags are written in key order: admin_level for boundaries, class
-// always, and housenumber or name when the feature has one.
-func (e *encoder) addFeature(kind, attr uint8, name string, geomType int) {
+// layerAndTags returns the buffer of a feature's layer and its encoded tags,
+// which are also left in e.tags: admin_level for boundaries, class, the subclass
+// and ramp of roads, then the layer's extra attributes (see attrs.go), and the
+// name of a point or the house number of an address. Two features of a layer have
+// the same tags exactly when they have the same attributes, because keys and
+// values are numbered per layer.
+func (e *encoder) layerAndTags(src Source, i int, kind uint8) (*layerBuf, []byte) {
 	k := classify.Kinds[kind]
-	l := e.layerFor(kindSlot[kind])
+	slot := kindSlot[kind]
+	l := e.layerFor(slot)
 	tags := e.tags[:0]
-	if k.Layer == "boundary" && attr > 0 {
+	if attr := src.Attr(i); k.Layer == "boundary" && attr > 0 {
 		tags = appendVarint(tags, uint64(l.key(keyAdminLevel)))
 		tags = appendVarint(tags, uint64(l.intValue(int64(attr))))
 	}
-	tags = appendVarint(tags, uint64(l.key(keyClass)))
-	tags = appendVarint(tags, uint64(l.strValue(k.Class)))
-	if name != "" {
+	blob := src.Extras(i)
+	if k.Layer != "housenumber" && k.Class != "" { // an address has only its number
+		// The kind of a point of interest only groups them, and a protected area's class
+		// is its protection title: each is written with the class its extras give.
+		own, hasOwn := []byte(k.Class), false
+		if (k.Layer == "poi" || k.Class == "protected_area") && blob != nil {
+			classify.ReadExtrasBytes(blob, func(key classify.Key, v []byte) {
+				if key == classify.KeyClass {
+					own, hasOwn = v, true
+				}
+			})
+		}
+		if hasOwn || k.Class != "protected_area" { // a protected area with no title has no class
+			tags = appendVarint(tags, uint64(l.key(keyClass)))
+			tags = appendVarint(tags, uint64(l.strValueBytes(own)))
+		}
+	}
+	if k.Layer == "transportation" {
+		if sc := subclassOf(k); sc != "" {
+			tags = appendVarint(tags, uint64(l.key(keySubclass)))
+			tags = appendVarint(tags, uint64(l.strValue(sc)))
+		}
+		if isLink(k) {
+			tags = appendVarint(tags, uint64(l.key(keyRamp)))
+			tags = appendVarint(tags, uint64(l.intValue(1)))
+		}
+	}
+	if k.Layer == "poi" && k.Class == "" { // a named area: no class, a rank by what it is
+		rank := int64(6)
+		if k.Value == "building_name" {
+			rank = 25
+		}
+		tags = appendVarint(tags, uint64(l.key(keyRank)))
+		tags = appendVarint(tags, uint64(l.intValue(rank)))
+	}
+	tags = e.writeAttrs(l, tags, k, slot, blob)
+	if name := src.Name(i); name != "" {
 		if k.Layer == "housenumber" {
 			tags = appendVarint(tags, uint64(l.key(keyHouseNumber)))
+			tags = appendVarint(tags, uint64(l.strValue(name)))
 		} else {
 			tags = appendVarint(tags, uint64(l.key(keyName)))
+			tags = appendVarint(tags, uint64(l.strValue(name)))
+			tags = appendVarint(tags, uint64(l.key(keyNameLatin)))
+			tags = appendVarint(tags, uint64(l.strValue(name)))
 		}
-		tags = appendVarint(tags, uint64(l.strValue(name)))
 	}
 	e.tags = tags
+	return l, tags
+}
 
+// writeFeature appends a feature with the given encoded tags and geometry.
+func (l *layerBuf) writeFeature(tags []byte, geomType int, geom []byte) {
 	// Feature: tags (2, packed), type (3), geometry (4, packed).
 	size := 1 + varintLen(uint64(len(tags))) + len(tags) +
 		2 +
-		1 + varintLen(uint64(len(e.geom))) + len(e.geom)
+		1 + varintLen(uint64(len(geom))) + len(geom)
 	l.feats = appendTag(l.feats, 2, 2)
 	l.feats = appendVarint(l.feats, uint64(size))
 	l.feats = appendTag(l.feats, 2, 2)
@@ -489,8 +641,56 @@ func (e *encoder) addFeature(kind, attr uint8, name string, geomType int) {
 	l.feats = appendTag(l.feats, 3, 0)
 	l.feats = appendVarint(l.feats, uint64(geomType))
 	l.feats = appendTag(l.feats, 4, 2)
-	l.feats = appendVarint(l.feats, uint64(len(e.geom)))
-	l.feats = append(l.feats, e.geom...)
+	l.feats = appendVarint(l.feats, uint64(len(geom)))
+	l.feats = append(l.feats, geom...)
+}
+
+// addFeature writes the geometry currently in e.geom as a feature of the given kind.
+func (e *encoder) addFeature(src Source, i int, kind uint8, geomType int) {
+	l, tags := e.layerAndTags(src, i, kind)
+	l.writeFeature(tags, geomType, e.geom)
+}
+
+// flushGroups writes each merged group of lines as one feature. The geometry is
+// delta coded with a position that carries on from one part to the next, so it
+// could not be written as the lines came in: it is written here, from absolute
+// coordinates, once the tile's lines are all collected.
+func (e *encoder) flushGroups() {
+	for _, s := range e.order {
+		l := &e.layers[s]
+		for gi := 0; gi < l.nGroups; gi++ {
+			g := &l.groups[gi]
+			e.geom = e.geom[:0]
+			var px, py int32
+			if g.point {
+				e.cmd(1, len(g.pts)/2)
+				e.intPoints(&px, &py, g.pts)
+				l.writeFeature(g.tags, typePoint, e.geom)
+				continue
+			}
+			from := int32(0)
+			for _, end := range g.ends {
+				n := int(end - from)
+				pts := g.pts[2*int(from) : 2*int(end)]
+				e.cmd(1, 1)
+				e.intPoints(&px, &py, pts[:2])
+				e.cmd(2, n-1)
+				e.intPoints(&px, &py, pts[2:])
+				from = end
+			}
+			l.writeFeature(g.tags, typeLine, e.geom)
+		}
+	}
+}
+
+// intPoints writes vertices given as x, y pairs of integer tile units.
+func (e *encoder) intPoints(prevX, prevY *int32, pts []int32) {
+	for k := 0; k+1 < len(pts); k += 2 {
+		x, y := pts[k], pts[k+1]
+		e.geom = appendVarint(e.geom, zigzag32(x-*prevX))
+		e.geom = appendVarint(e.geom, zigzag32(y-*prevY))
+		*prevX, *prevY = x, y
+	}
 }
 
 // encode builds the tile at (z, tx, ty) from the features in idx. It returns
@@ -498,6 +698,8 @@ func (e *encoder) addFeature(kind, attr uint8, name string, geomType int) {
 // valid until the next call.
 func (e *encoder) encode(src Source, z, tx, ty int, idx []uint32) []byte {
 	e.scale = math.Ldexp(1, z)
+	e.zoom = z
+	e.minArea = minAreaAt(z)
 	e.ox, e.oy = float64(tx), float64(ty)
 	for _, s := range e.order {
 		e.layers[s].reset()
@@ -511,6 +713,7 @@ func (e *encoder) encode(src Source, z, tx, ty int, idx []uint32) []byte {
 		}
 		e.feature(src, int(i), src.Kind(int(i)), geom)
 	}
+	e.flushGroups()
 	if len(e.order) == 0 {
 		return nil
 	}
@@ -548,22 +751,31 @@ func (e *encoder) encode(src Source, z, tx, ty int, idx []uint32) []byte {
 
 // feature clips, simplifies and writes one feature.
 func (e *encoder) feature(src Source, i int, kind uint8, g orb.Geometry) {
+	e.tolSq = tolSqAt(kind, e.zoom)
 	switch v := g.(type) {
 	case orb.Point:
 		p := orb.Point{(v[0]*e.scale - e.ox) * extent, (v[1]*e.scale - e.oy) * extent}
 		if p[0] < -buffer || p[1] < -buffer || p[0] > extent+buffer || p[1] > extent+buffer {
 			return
 		}
+		if combinePoints {
+			l, tags := e.layerAndTags(src, i, kind)
+			g := l.pointGroup(tags)
+			g.pts = append(g.pts, int32(p[0]), int32(p[1]))
+			return
+		}
 		e.geom = e.geom[:0]
 		e.cmd(1, 1)
 		var px, py int32
 		e.points(&px, &py, []orb.Point{p})
-		e.addFeature(kind, src.Attr(i), src.Name(i), typePoint)
+		e.addFeature(src, i, kind, typePoint)
 	case orb.LineString:
 		e.out, e.ends = e.out[:0], e.ends[:0]
+		e.closed = len(v) > 3 && v[0] == v[len(v)-1]
 		e.addLine(v)
 		e.finishLines(src, i, kind)
 	case orb.MultiLineString:
+		e.closed = false
 		e.out, e.ends = e.out[:0], e.ends[:0]
 		for _, l := range v {
 			e.addLine(l)
@@ -591,8 +803,14 @@ func (e *encoder) addLine(l orb.LineString) {
 	e.clipLine(e.proj)
 }
 
-// finishLines simplifies the parts collected in e.out and writes them as one feature.
+// finishLines simplifies the parts collected in e.out and writes them as one
+// feature, or, below combineLinesBelow, adds them to the group of lines that have
+// the same attributes, to be written with the rest at the end of the tile.
 func (e *encoder) finishLines(src Source, i int, kind uint8) {
+	if e.zoom < combineLinesBelow {
+		e.mergeLines(src, i, kind)
+		return
+	}
 	e.geom = e.geom[:0]
 	var px, py int32
 	start, parts := 0, 0
@@ -611,7 +829,42 @@ func (e *encoder) finishLines(src Source, i int, kind uint8) {
 	if parts == 0 {
 		return
 	}
-	e.addFeature(kind, src.Attr(i), src.Name(i), typeLine)
+	e.addFeature(src, i, kind, typeLine)
+	if lb, ok := e.labelFor(src, i, kind); ok {
+		l, tags := e.labelTags(src, i, classify.Kinds[kind], lb)
+		l.writeFeature(tags, typeLine, e.geom)
+	}
+}
+
+// mergeLines adds the parts collected in e.out to their group.
+func (e *encoder) mergeLines(src Source, i int, kind uint8) {
+	var g, gl *lineGroup // the road's group, and its label's group
+	start := 0
+	for _, end := range e.ends {
+		part := e.simplify(e.out[start:end])
+		start = end
+		if len(part) < 2 {
+			continue
+		}
+		if g == nil {
+			l, tags := e.layerAndTags(src, i, kind)
+			g = l.group(tags)
+			if lb, ok := e.labelFor(src, i, kind); ok {
+				ll, ltags := e.labelTags(src, i, classify.Kinds[kind], lb)
+				gl = ll.group(ltags)
+			}
+		}
+		for _, p := range part {
+			g.pts = append(g.pts, int32(p[0]), int32(p[1]))
+		}
+		g.ends = append(g.ends, int32(len(g.pts)/2))
+		if gl != nil {
+			for _, p := range part {
+				gl.pts = append(gl.pts, int32(p[0]), int32(p[1]))
+			}
+			gl.ends = append(gl.ends, int32(len(gl.pts)/2))
+		}
+	}
 }
 
 // addPolygon clips and simplifies the rings of one polygon and appends them to
@@ -623,9 +876,9 @@ func (e *encoder) addPolygon(p orb.Polygon) {
 		e.proj = e.project(e.proj[:0], ring)
 		var r []orb.Point
 		outside, area := boundsOutside(e.proj)
-		if k == 0 && !outside && area < minArea {
+		if k == 0 && !outside && area < e.minArea {
 			// Clipping and simplifying only shrink the box, so the polygon is
-			// certain to fall under minArea: skip the work.
+			// certain to fall under the minimum area: skip the work.
 			outside = true
 		}
 		if !outside {
@@ -638,8 +891,12 @@ func (e *encoder) addPolygon(p orb.Polygon) {
 			}
 			continue
 		}
-		r = e.simplify(r)
-		if len(r) < 4 || (k == 0 && ringArea(r) < minArea) {
+		if k == 0 {
+			r = e.simplifyOuter(r)
+		} else {
+			r = e.simplify(r)
+		}
+		if len(r) < 4 || (k == 0 && ringArea(r) < e.minArea) {
 			if k == 0 {
 				e.out, e.ends = e.out[:mark], e.ends[:markEnds]
 				return
@@ -671,5 +928,5 @@ func (e *encoder) finishPolygons(src Source, i int, kind uint8) {
 		e.points(&px, &py, ring[1:])
 		e.cmd(7, 1)
 	}
-	e.addFeature(kind, src.Attr(i), src.Name(i), typePolygon)
+	e.addFeature(src, i, kind, typePolygon)
 }

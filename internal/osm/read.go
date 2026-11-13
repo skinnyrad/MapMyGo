@@ -14,12 +14,14 @@ package osm
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 
 	"github.com/edsrzf/mmap-go"
 	"github.com/paulmach/orb"
 
+	"mapmygo/internal/classify"
 	"mapmygo/internal/progress"
 )
 
@@ -28,41 +30,74 @@ const NoKind = 255
 
 // wayRec is the in-memory record for one way. Its node references are in the
 // shared reference file, starting at RefStart.
+//
+// A way can be drawn as two things at once (a library is a building and a
+// landuse): Kind is the first and Kind2 the second, and the second is a feature of
+// its own to the tiler (see Data.Len). 48 bytes: the fields are ordered so that
+// nothing is padded.
 type wayRec struct {
-	ID       int64
-	RefStart uint64
-	Version  int32
-	RefCount uint32
-	Kind     uint8
-	Attr     uint8
-	Area     bool
-	Member   bool       // a multipolygon relation uses the way
-	Box      [4]float32 // world coordinates: minX, minY, maxX, maxY; set by Resolve
+	ID        int64
+	RefStart  uint64
+	RefCount  uint32
+	Extra     uint32     // offset of its extras in Data.extras; 0 for none
+	Box       [4]float32 // world coordinates: minX, minY, maxX, maxY; set by Resolve
+	Version   uint16     // saturated: only used to keep the newest of a way read twice
+	Kind      uint8
+	Kind2     uint8 // NoKind for none
+	flags     uint8 // flagArea, flagMember, flagLabel
+	AreaZoom  uint8 // the zoom its size gives Kind, from Resolve; 0 for none (see classify.AreaZoom)
+	AreaZoom2 uint8 // the same for Kind2
 }
+
+const (
+	flagArea   = 1 << iota // a closed way drawn as a polygon
+	flagMember             // a multipolygon relation uses the way
+	flagLabel              // the way has point features, placed once it is resolved
+)
+
+// isArea: the way is drawn as a polygon (its Kind is an area).
+func (w *wayRec) isArea() bool   { return w.flags&flagArea != 0 }
+func (w *wayRec) isMember() bool { return w.flags&flagMember != 0 }
+func (w *wayRec) hasLabel() bool { return w.flags&flagLabel != 0 }
 
 type relRec struct {
 	ID      int64
 	Version int32
 	Kind    uint8
 	Attr    uint8
+	More    []classify.Match // further polygon kinds it is drawn as (Kind is the first)
+	Labels  []classify.Match // point kinds, drawn at the centre of the polygon
+	Extras  []byte           // see classify.AppendExtras; nil for none
 	Outer   []int64
 	Inner   []int64
 }
 
 // pointFeature is a point feature. It holds no pointers, so the garbage
-// collector does not have to scan the many points an extract contains. Its
-// name is stored in the shared nameBytes buffer.
+// collector does not have to scan the many points an extract contains. Its name
+// and other attributes are in Data.extras at Extra.
 type pointFeature struct {
-	X, Y    float32
-	NameOff uint32
-	NameLen uint16
-	Kind    uint8
-	Attr    uint8
+	X, Y  uint32 // fixed point, see fixX and fixY
+	Extra uint32 // offset of its extras in Data.extras; 0 for none
+	Kind  uint8
+	Attr  uint8
+}
+
+// labelRec is a point feature that belongs to a way, drawn at the centre of its
+// polygon once the way's nodes are known (BuildRelations).
+type labelRec struct {
+	ID    int64 // the way
+	Extra uint32
+	Kind  uint8
+	Attr  uint8
+	Ok    bool   // X and Y are set: the way has some nodes
+	X, Y  uint32 // the centre, fixed point; set by measureWay
 }
 
 // memFeature is a feature held in memory: points, relations, and ocean polygons.
 type memFeature struct {
 	Kind, Attr uint8
+	AreaZoom   uint8 // the zoom its size gives it; 0 for none
+	Extras     []byte
 	Box        [4]float32
 	Geom       orb.Geometry
 }
@@ -88,14 +123,19 @@ type Data struct {
 	reorderMin   int64
 	reorderParts int
 
-	memberIDs []int64 // sorted, unique: ways used by a multipolygon
+	second    []uint32   // ways drawn as a second thing: feature len(ways)+len(mem)+len(points)+j is way second[j] as its Kind2
+	memberIDs []int64    // sorted, unique: ways used by a multipolygon
+	adminWays []adminRec // the ways of administrative relations; sorted, one per way, by prepAdmin
+	adminBits []uint64   // a filter over adminWays, so most ways skip the search
+	bounds    []boundaryRec
 	rels      []relRec
 	ways      []wayRec
 	refs      *int64Writer // raw node references, 8 bytes each
 	refMap    mmap.MMap    // the reference file, mapped read-only by Resolve
 	mem       []memFeature
 	points    []pointFeature
-	nameBytes []byte
+	labels    []labelRec
+	extras    []byte // the extras of ways (classify.AppendExtras); starts with a pad byte so 0 means none
 
 	// Bounds of all nodes, in degrees: minLon, minLat, maxLon, maxLat.
 	Bounds [4]float64
@@ -108,7 +148,7 @@ func NewData(dir string, workers int) (*Data, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Data{Dir: dir, Workers: workers, refs: refs}, nil
+	return &Data{Dir: dir, Workers: workers, refs: refs, extras: []byte{0}}, nil
 }
 
 // WayCount returns the number of ways kept for drawing or multipolygons.
@@ -150,6 +190,7 @@ func (d *Data) ReadRelations(path string, st *progress.Stage) error {
 				d.memberIDs = append(d.memberIDs, r.Inner...)
 			}
 			d.rels = append(d.rels, rb.rels...)
+			d.adminWays = append(d.adminWays, rb.admin...)
 			return nil
 		})
 	if err != nil {
@@ -207,10 +248,15 @@ func (d *Data) ReadNodes(path string, st *progress.Stage) error {
 				d.extendBounds(float64(nb.bounds[0])/1e7, float64(nb.bounds[1])/1e7)
 				d.extendBounds(float64(nb.bounds[2])/1e7, float64(nb.bounds[3])/1e7)
 			}
-			base := uint32(len(d.nameBytes))
-			d.nameBytes = append(d.nameBytes, nb.names...)
+			if uint64(len(d.extras))+uint64(len(nb.extras)) > math.MaxUint32 {
+				return fmt.Errorf("too many names and attributes to keep in memory")
+			}
+			extraBase := uint32(len(d.extras))
+			d.extras = append(d.extras, nb.extras...)
 			for _, pf := range nb.points {
-				pf.NameOff += base
+				if pf.Extra != 0 {
+					pf.Extra += extraBase - 1 // block offsets are 1 based
+				}
 				d.points = append(d.points, pf)
 			}
 			return nil
@@ -255,13 +301,15 @@ func (d *Data) ReadWays(path string, st *progress.Stage) error {
 		_, ok := slices.BinarySearch(d.memberIDs, id)
 		return ok
 	}
+	d.prepAdmin()
+	admin := d.adminLevelOf
 	err = blockPipeline(p, ways, d.workers(), st,
 		func() func(*primBlock) (*wayBlock, error) {
 			sc := newScratch()
 			if d.inline {
 				sc.nodes = &d.nodes
 			}
-			return func(pb *primBlock) (*wayBlock, error) { return sc.decodeWays(pb, member) }
+			return func(pb *primBlock) (*wayBlock, error) { return sc.decodeWays(pb, member, admin) }
 		},
 		func(wb *wayBlock) error {
 			base := d.refs.n
@@ -270,8 +318,23 @@ func (d *Data) ReadWays(path string, st *progress.Stage) error {
 			if err != nil {
 				return err
 			}
+			if uint64(len(d.extras))+uint64(len(wb.extras)) > math.MaxUint32 {
+				return fmt.Errorf("too many names and attributes to keep in memory")
+			}
+			extraBase := uint32(len(d.extras))
+			d.extras = append(d.extras, wb.extras...)
+			d.bounds = append(d.bounds, wb.bounds...)
+			for _, lr := range wb.labels {
+				if lr.Extra != 0 {
+					lr.Extra += extraBase - 1
+				}
+				d.labels = append(d.labels, lr)
+			}
 			for _, w := range wb.ways {
 				w.RefStart += base
+				if w.Extra != 0 {
+					w.Extra += extraBase - 1 // block offsets are 1 based
+				}
 				d.ways = append(d.ways, w)
 			}
 			return nil
@@ -282,13 +345,49 @@ func (d *Data) ReadWays(path string, st *progress.Stage) error {
 	return nil
 }
 
-// pointName returns the label for a point feature: its name, or its house
-// number for address points.
-func pointName(tags map[string]string) string {
-	if hn := tags["addr:housenumber"]; hn != "" && tags["name"] == "" {
-		return hn
+// prepAdmin sorts the ways of administrative relations, keeps the lowest level of
+// each, and builds the filter adminLevelOf checks first.
+func (d *Data) prepAdmin() {
+	if d.adminBits != nil || len(d.adminWays) == 0 {
+		return
 	}
-	return tags["name"]
+	slices.SortFunc(d.adminWays, func(a, b adminRec) int {
+		if c := cmp.Compare(a.Way, b.Way); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Level, b.Level)
+	})
+	out := d.adminWays[:0]
+	for i, a := range d.adminWays {
+		if i == 0 || a.Way != d.adminWays[i-1].Way {
+			out = append(out, a)
+		}
+	}
+	d.adminWays = out
+	d.adminBits = make([]uint64, 1<<18) // 2^24 bits
+	for _, a := range out {
+		h := adminHash(a.Way)
+		d.adminBits[h>>6] |= 1 << (h & 63)
+	}
+}
+
+func adminHash(id int64) uint64 { return (uint64(id) * 0x9E3779B97F4A7C15) >> 40 }
+
+// adminLevelOf is the lowest admin_level of the administrative relations that
+// contain the way, or 0 for none. prepAdmin must have run.
+func (d *Data) adminLevelOf(id int64) uint8 {
+	if d.adminBits == nil {
+		return 0
+	}
+	h := adminHash(id)
+	if d.adminBits[h>>6]&(1<<(h&63)) == 0 {
+		return 0
+	}
+	i, ok := slices.BinarySearchFunc(d.adminWays, id, func(a adminRec, id int64) int { return cmp.Compare(a.Way, id) })
+	if !ok {
+		return 0
+	}
+	return d.adminWays[i].Level
 }
 
 func (d *Data) extendBounds(lon, lat float64) {
@@ -375,22 +474,81 @@ func (d *Data) wayIndex(id int64) (int, bool) {
 	return i, i < len(d.ways) && d.ways[i].ID == id
 }
 
-// Name returns the name of feature i, or "" when it has none. Only point
-// features keep names; ways and multipolygons do not.
+// Extras returns the extras blob of feature i (see classify.ReadExtras), or nil
+// when it has none. Points keep only a name, see Name.
+func (d *Data) Extras(i int) []byte {
+	switch {
+	case i < len(d.ways):
+		if off := d.ways[i].Extra; off != 0 {
+			return d.extras[off:]
+		}
+		return nil
+	case i < len(d.ways)+len(d.mem):
+		return d.mem[i-len(d.ways)].Extras
+	}
+	if w, ok := d.secondWay(i); ok {
+		if w.Extra != 0 {
+			return d.extras[w.Extra:]
+		}
+		return nil
+	}
+	if off := d.points[i-len(d.ways)-len(d.mem)].Extra; off != 0 {
+		return d.extras[off:]
+	}
+	return nil
+}
+
+// Name returns the name of point feature i (its house number for an address), or
+// "" when it has none. Ways and multipolygons keep theirs with their other extras,
+// see Extras.
 func (d *Data) Name(i int) string {
+	var blob []byte
 	switch {
 	case i < len(d.ways):
 		return ""
 	case i < len(d.ways)+len(d.mem):
+		// A relation's own feature has its name with its extras; only the point
+		// features it was given are labelled with it.
+		if m := d.mem[i-len(d.ways)]; classify.Kinds[m.Kind].Geom == classify.Point {
+			blob = m.Extras
+		}
+	default:
+		if _, ok := d.secondWay(i); ok {
+			return ""
+		}
+		if off := d.points[i-len(d.ways)-len(d.mem)].Extra; off != 0 {
+			blob = d.extras[off:]
+		}
+	}
+	if blob == nil {
 		return ""
 	}
-	p := d.points[i-len(d.ways)-len(d.mem)]
-	return string(d.nameBytes[p.NameOff : p.NameOff+uint32(p.NameLen)])
+	want := classify.KeyName
+	if classify.Kinds[d.Kind(i)].Layer == "housenumber" {
+		want = classify.KeyHouseNumber
+	}
+	var name string
+	classify.ReadExtras(blob, func(k classify.Key, v string) {
+		if k == want {
+			name = v
+		}
+	})
+	return name
 }
 
-// Len returns the number of features: ways, then in-memory features, then points.
+// Len returns the number of features: ways, then in-memory features, then points,
+// then the second kinds of the ways that have one.
 func (d *Data) Len() int {
-	return len(d.ways) + len(d.mem) + len(d.points)
+	return len(d.ways) + len(d.mem) + len(d.points) + len(d.second)
+}
+
+// secondWay returns the way behind feature i when it is the second kind of a way.
+func (d *Data) secondWay(i int) (*wayRec, bool) {
+	j := i - len(d.ways) - len(d.mem) - len(d.points)
+	if j < 0 || j >= len(d.second) {
+		return nil, false
+	}
+	return &d.ways[d.second[j]], true
 }
 
 // Box returns the bounding box of feature i in world coordinates.
@@ -401,8 +559,12 @@ func (d *Data) Box(i int) [4]float32 {
 	case i < len(d.ways)+len(d.mem):
 		return d.mem[i-len(d.ways)].Box
 	}
+	if w, ok := d.secondWay(i); ok {
+		return w.Box
+	}
 	p := d.points[i-len(d.ways)-len(d.mem)]
-	return [4]float32{p.X, p.Y, p.X, p.Y}
+	x, y := float32(unfixX(p.X)), float32(unfixY(p.Y))
+	return [4]float32{x, y, x, y}
 }
 
 // Kind returns the classify kind of feature i. NoKind means the feature is not drawn.
@@ -413,18 +575,39 @@ func (d *Data) Kind(i int) uint8 {
 	case i < len(d.ways)+len(d.mem):
 		return d.mem[i-len(d.ways)].Kind
 	}
+	if w, ok := d.secondWay(i); ok {
+		return w.Kind2
+	}
 	return d.points[i-len(d.ways)-len(d.mem)].Kind
 }
 
-// Attr returns the numeric attribute of feature i.
+// Attr returns the numeric attribute of feature i (the admin level of a boundary).
 func (d *Data) Attr(i int) uint8 {
 	switch {
 	case i < len(d.ways):
-		return d.ways[i].Attr
+		return 0
 	case i < len(d.ways)+len(d.mem):
 		return d.mem[i-len(d.ways)].Attr
 	}
+	if _, ok := d.secondWay(i); ok {
+		return 0
+	}
 	return d.points[i-len(d.ways)-len(d.mem)].Attr
+}
+
+// AreaZoom returns the zoom the size of feature i gives it, or 0 when its kind has
+// no area rule (or it is not a polygon). See classify.AreaZoom.
+func (d *Data) AreaZoom(i int) int {
+	switch {
+	case i < len(d.ways):
+		return int(d.ways[i].AreaZoom)
+	case i < len(d.ways)+len(d.mem):
+		return int(d.mem[i-len(d.ways)].AreaZoom)
+	}
+	if w, ok := d.secondWay(i); ok {
+		return int(w.AreaZoom2)
+	}
+	return 0
 }
 
 // Geom returns the geometry of feature i in world coordinates. It returns nil
@@ -432,21 +615,32 @@ func (d *Data) Attr(i int) uint8 {
 func (d *Data) Geom(i int) orb.Geometry {
 	switch {
 	case i < len(d.ways):
-		w := d.ways[i]
-		pts := d.wayPoints(w.RefStart, w.RefCount)
-		if w.Area {
-			if len(pts) < 4 {
-				return nil
-			}
-			return orb.Polygon{pts}
-		}
-		if len(pts) < 2 {
-			return nil
-		}
-		return orb.LineString(pts)
+		return d.wayGeom(&d.ways[i], d.ways[i].Kind)
 	case i < len(d.ways)+len(d.mem):
 		return d.mem[i-len(d.ways)].Geom
 	}
+	if w, ok := d.secondWay(i); ok {
+		return d.wayGeom(w, w.Kind2)
+	}
 	p := d.points[i-len(d.ways)-len(d.mem)]
-	return orb.Point{float64(p.X), float64(p.Y)}
+	return orb.Point{unfixX(p.X), unfixY(p.Y)}
+}
+
+// wayGeom is the way's line or polygon, whichever the kind is drawn as.
+func (d *Data) wayGeom(w *wayRec, kind uint8) orb.Geometry {
+	pts := d.wayPoints(w.RefStart, w.RefCount)
+	area := w.isArea()
+	if kind != NoKind {
+		area = classify.Kinds[kind].Geom == classify.Area
+	}
+	if area {
+		if len(pts) < 4 {
+			return nil
+		}
+		return orb.Polygon{pts}
+	}
+	if len(pts) < 2 {
+		return nil
+	}
+	return orb.LineString(pts)
 }

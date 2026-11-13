@@ -35,6 +35,16 @@ CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, t
 // far more than building it once.
 const tileIndex = `CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);`
 
+// pageSize is the SQLite page size of new files. A tile that does not fit in a leaf
+// goes to a chain of overflow pages and wastes, on average, half a page, and a leaf
+// wastes the end of its last page, so with ~800K tiles of ~4 KB the page size sets the
+// size of the file: measured on the same tiles of us-south, 16 KB pages gave 4.05 GB,
+// 4 KB 3.88 GB, 2 KB 3.76 GB, 1 KB 3.67 GB and 512 B 3.62 GB (the tiles are 3.48 GB).
+// 1 KB keeps the trees shallow.
+const pageSize = 1024
+
+const pagePragma = "&_pragma=page_size(1024)"
+
 func open(path string, mustExist bool, pragmas string) (*DB, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -63,7 +73,7 @@ func Open(path string) (*DB, error) {
 // Create makes a new MBTiles file that is ready for ordinary use, including
 // Put's replace-on-conflict. It fails if the file already exists.
 func Create(path string) (*DB, error) {
-	return create(path, "", schema+tileIndex)
+	return create(path, pagePragma, schema+tileIndex)
 }
 
 // CreateBulk makes a new MBTiles file for loading many tiles in one go, as the
@@ -72,7 +82,7 @@ func Create(path string) (*DB, error) {
 // tile index until Finish is called, so Put inserts without replacing. The
 // pragmas apply to this connection only; files opened later behave as usual.
 func CreateBulk(path string) (*DB, error) {
-	return create(path, "&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)&_pragma=locking_mode(EXCLUSIVE)&_pragma=cache_size(-262144)", schema)
+	return create(path, pagePragma+"&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)&_pragma=locking_mode(EXCLUSIVE)&_pragma=cache_size(-262144)", schema)
 }
 
 func create(path, pragmas, ddl string) (*DB, error) {

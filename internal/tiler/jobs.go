@@ -77,13 +77,13 @@ var earlyOut = true
 const boxMargin = 2e-7
 
 // wanted reports whether feature i can appear in a tile at zoom z. unit is the
-// number of tile units in one world unit at that zoom (scale * extent). A polygon whose box is smaller than minArea is not wanted: the
+// number of tile units in one world unit at that zoom (scale * extent). A polygon whose box is smaller than the minimum area for the zoom is not wanted: the
 // area of a polygon after clipping and simplifying cannot exceed that of its
-// box, and encodeTile drops polygons under minArea, so the tile would be the
+// box, and the encoder drops polygons under that area, so the tile would be the
 // same without it, and cheaper.
-func wanted(src Source, kindMin []int, i uint32, z int, unit float64) bool {
+func wanted(src Source, vis visibility, i uint32, z int, unit float64) bool {
 	k := src.Kind(int(i))
-	if kindMin[k] > z {
+	if vis.minZoom(src, i) > z {
 		return false
 	}
 	if earlyOut && classify.Kinds[k].Geom == classify.Area {
@@ -91,7 +91,7 @@ func wanted(src Source, kindMin []int, i uint32, z int, unit float64) bool {
 		m := boxMargin * unit
 		w := float64(b[2]-b[0])*unit + 2*m
 		h := float64(b[3]-b[1])*unit + 2*m
-		if w*h < minArea {
+		if w*h < minAreaAt(z) {
 			return false
 		}
 	}
@@ -109,7 +109,7 @@ type tileGroups struct {
 
 // groupTiles lists the features of each tile of r at zoom z. It is a counting
 // sort: the tile numbers are small and dense, so there is nothing to compare.
-func groupTiles(src Source, z int, list []uint32, r rect, kindMin []int) tileGroups {
+func groupTiles(src Source, z int, list []uint32, r rect, vis visibility) tileGroups {
 	scale := math.Ldexp(1, z)
 	unit := scale * extent
 	maxIdx := int(scale) - 1
@@ -119,7 +119,7 @@ func groupTiles(src Source, z int, list []uint32, r rect, kindMin []int) tileGro
 
 	each := func(visit func(t int, i uint32)) {
 		for _, i := range list {
-			if !wanted(src, kindMin, i, z, unit) {
+			if !wanted(src, vis, i, z, unit) {
 				continue
 			}
 			tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, maxIdx)
@@ -235,11 +235,12 @@ func planRootZoom(src Source, opts Options, list []uint32, z int) []work {
 	scale := math.Ldexp(1, z)
 	unit := scale * extent
 	maxIdx := int(scale) - 1
+	vis := opts.visibility()
 
 	// The block of tiles that any wanted feature touches.
 	bounds := rect{x0: maxIdx + 1, x1: -1, y0: maxIdx + 1, y1: -1}
 	for _, i := range list {
-		if !wanted(src, opts.KindMinZoom, i, z, unit) {
+		if !wanted(src, vis, i, z, unit) {
 			continue
 		}
 		tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, maxIdx)
@@ -253,7 +254,7 @@ func planRootZoom(src Source, opts Options, list []uint32, z int) []work {
 	weights := make([]int32, bounds.width()*h)
 	total := 0
 	for _, i := range list {
-		if !wanted(src, opts.KindMinZoom, i, z, unit) {
+		if !wanted(src, vis, i, z, unit) {
 			continue
 		}
 		tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, maxIdx)
@@ -330,7 +331,7 @@ func planRootZoom(src Source, opts Options, list []uint32, z int) []work {
 	lists := make([][]uint32, len(leaves))
 	var seen []int32
 	for _, i := range list {
-		if !wanted(src, opts.KindMinZoom, i, z, unit) {
+		if !wanted(src, vis, i, z, unit) {
 			continue
 		}
 		tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, maxIdx)

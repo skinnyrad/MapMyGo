@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -162,17 +161,9 @@ func fieldFor(cfg *config.Config, name string) (field, bool) {
 		return presetField("Memory limit", &cfg.MemoryLimitGB, memoryPresets), true
 	case "layers":
 		return field{
-			label: "Layers",
-			show: func() string {
-				on := 0
-				for _, l := range cfg.Layers {
-					if l.Enabled {
-						on++
-					}
-				}
-				return fmt.Sprintf("%d of %d enabled", on, len(cfg.Layers))
-			},
-			edit: func() error { return editLayers(cfg) },
+			label: "Layers and what shows when",
+			show:  func() string { return layersSummary(cfg) },
+			edit:  func() error { return editLayers(cfg) },
 		}, true
 	}
 	return field{}, false
@@ -240,40 +231,4 @@ func askSave(cfg config.Config) error {
 	}
 	fmt.Println("saved", path)
 	return nil
-}
-
-func editLayers(cfg *config.Config) error {
-	names := sortedLayers(cfg)
-	var chosen []string
-	var opts []huh.Option[string]
-	for _, n := range names {
-		opt := huh.NewOption(n, n)
-		if cfg.Layers[n].Enabled {
-			opt = opt.Selected(true)
-			chosen = append(chosen, n)
-		}
-		opts = append(opts, opt)
-	}
-	if err := huh.NewMultiSelect[string]().Title("Enabled layers").Options(opts...).Value(&chosen).Run(); err != nil {
-		return err
-	}
-	on := map[string]bool{}
-	for _, n := range chosen {
-		on[n] = true
-	}
-	for _, n := range names {
-		l := cfg.Layers[n]
-		l.Enabled = on[n]
-		cfg.Layers[n] = l
-	}
-	return nil
-}
-
-func sortedLayers(cfg *config.Config) []string {
-	names := make([]string, 0, len(cfg.Layers))
-	for n := range cfg.Layers {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
 }
