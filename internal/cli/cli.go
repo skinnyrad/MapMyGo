@@ -25,8 +25,8 @@ Generic flags:
 // Run executes the command named by args[0].
 func Run(args []string) error {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, usageText)
-		return errors.New("no command given")
+		fmt.Println(usageText)
+		return nil
 	}
 	switch args[0] {
 	case "serve":
@@ -77,27 +77,36 @@ type configFlags struct {
 
 func addConfigFlags(fs *flag.FlagSet, generate bool) configFlags {
 	c := configFlags{
-		use:  fs.String("use-config", "", "run with settings from this YAML file, without opening the menu"),
-		load: fs.String("load-config", "", "open the menu with settings loaded from this YAML file"),
-		save: fs.String("save-config", "", "save the final settings to this YAML file"),
+		use:  stringFlag(fs, "config", "c", "run with settings from this YAML file, without opening the menu"),
+		load: stringFlag(fs, "load-config", "l", "open the menu with settings loaded from this YAML file"),
+		save: stringFlag(fs, "save-config", "s", "save the final settings to this YAML file"),
 	}
 	if generate {
-		c.generate = fs.String("generate-config", "", "open the menu and save a config file, without any input files")
+		c.generate = stringFlag(fs, "generate-config", "g", "open the menu and save a config file, without any input files")
 	}
 	return c
+}
+
+// stringFlag registers a string flag under both its long name and a
+// one-letter shorthand, sharing one value.
+func stringFlag(fs *flag.FlagSet, name, short, usage string) *string {
+	p := new(string)
+	fs.StringVar(p, name, "", usage)
+	fs.StringVar(p, short, "", usage)
+	return p
 }
 
 // generating reports whether --generate-config was given.
 func (c configFlags) generating() bool { return c.generate != nil && *c.generate != "" }
 
-// config returns the starting configuration: from --use-config or --load-config,
+// config returns the starting configuration: from --config or --load-config,
 // or the defaults.
 func (c configFlags) config() (config.Config, error) {
 	if *c.use != "" && *c.load != "" {
-		return config.Config{}, errors.New("use --use-config or --load-config, not both")
+		return config.Config{}, errors.New("use --config or --load-config, not both")
 	}
 	if c.generating() && *c.use != "" {
-		return config.Config{}, errors.New("--generate-config cannot be combined with --use-config")
+		return config.Config{}, errors.New("--generate-config cannot be combined with --config")
 	}
 	switch {
 	case *c.use != "":
@@ -108,7 +117,7 @@ func (c configFlags) config() (config.Config, error) {
 	return config.Default(), nil
 }
 
-// menu reports whether the menu should open: always, except with --use-config.
+// menu reports whether the menu should open: always, except with --config.
 func (c configFlags) menu() bool {
 	return *c.use == ""
 }
@@ -125,9 +134,18 @@ func (c configFlags) saveTo(cfg config.Config) error {
 	return nil
 }
 
-// setFlags reports which flags were given on the command line.
+// setFlags reports which flags were given on the command line, counting a
+// shorthand (such as -o) as its long name (output).
 func setFlags(fs *flag.FlagSet) map[string]bool {
 	set := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	fs.Visit(func(f *flag.Flag) {
+		set[f.Name] = true
+		// Report the long name when a shorthand was used.
+		for long, short := range shorthands {
+			if f.Name == short {
+				set[long] = true
+			}
+		}
+	})
 	return set
 }

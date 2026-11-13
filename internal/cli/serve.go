@@ -30,6 +30,7 @@ func runServe(args []string) error {
 	cacheMB := fs.Int("cache-mb", 256, "in-memory cache for rendered tiles, in MB")
 	workers := fs.Int("render-workers", runtime.NumCPU(), "maximum number of tiles rendered at once")
 	tileSize := fs.Int("tile-size", 256, "size of rendered vector tiles in pixels")
+	setUsage(fs, "Usage: mapmygo serve [flags] tiles.mbtiles|tiles.pmtiles", "Serve flags:", "style", "host", "port", "cache-mb", "render-workers", "tile-size")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err

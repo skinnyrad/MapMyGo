@@ -34,7 +34,7 @@ func fileNames(paths []string) string {
 
 func runCreate(args []string) error {
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
-	output := fs.String("output", "", "output MBTiles file (default "+config.DefaultOutput+")")
+	output := stringFlag(fs, "output", "o", "output MBTiles file (default "+config.DefaultOutput+")")
 	cf := addConfigFlags(fs, true)
 	workers := fs.Int("workers", 0, "worker threads (0 = one per CPU)")
 	batch := fs.Int("batch-size", 0, "tiles per database transaction")
@@ -43,6 +43,7 @@ func runCreate(args []string) error {
 	memoryGB := fs.Int("memory-limit", 0, "memory limit in GB (default 8)")
 	tempDir := fs.String("temp-dir", "", "directory for temporary files (default: the system temp directory)")
 	cpuProfile := fs.String("cpuprofile", "", "write a CPU profile to this file (for performance work)")
+	setUsage(fs, "Usage: mapmygo create [flags] a.osm.pbf [more.osm.pbf] [water.shp]", "Create flags:", "output", "workers", "batch-size", "min-zoom", "max-zoom", "memory-limit", "temp-dir", "cpuprofile")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err

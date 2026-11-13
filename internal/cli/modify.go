@@ -18,6 +18,7 @@ func runModify(args []string) error {
 	cf := addConfigFlags(fs, false)
 	workers := fs.Int("workers", 0, "worker threads (0 = one per CPU)")
 	batch := fs.Int("batch-size", 0, "tiles per database transaction")
+	setUsage(fs, "Usage: mapmygo modify [flags] target.mbtiles", "Modify flags:", "workers", "batch-size")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err

@@ -14,6 +14,7 @@ func runAdd(args []string) error {
 	onConflict := fs.String("on-conflict", "", "replace, merge, or skip (default: replace; merge for ocean polygons)")
 	workers := fs.Int("workers", 0, "worker threads (0 = one per CPU)")
 	batch := fs.Int("batch-size", 0, "tiles per database transaction")
+	setUsage(fs, "Usage: mapmygo add [flags] target.mbtiles source.osm.pbf [water.shp ...]", "Add flags:", "on-conflict", "workers", "batch-size")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
