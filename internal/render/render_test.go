@@ -325,3 +325,36 @@ func TestLabelsFromNeighboursAreNotCutOff(t *testing.T) {
 		t.Errorf("the neighbour's label should reach into this tile, found %d dark pixels", n)
 	}
 }
+
+func TestOverlappingPolygonsInOneLayerBothFill(t *testing.T) {
+	st, err := style.Parse([]byte(`{"version":8,"layers":[
+		{"id":"bg","type":"background","paint":{"background-color":"#ffffff"}},
+		{"id":"w","type":"fill","source-layer":"water","paint":{"fill-color":"#0000ff"}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A sea with a hole for land, and a bay that overlaps both the sea and the land.
+	sea := orb.Polygon{
+		{{0, 0}, {4096, 0}, {4096, 4096}, {0, 4096}, {0, 0}},
+		{{500, 500}, {1500, 500}, {1500, 1500}, {500, 1500}, {500, 500}}, // land
+	}
+	bay := orb.Polygon{{{1000, 1000}, {2500, 1000}, {2500, 2500}, {1000, 2500}, {1000, 1000}}}
+	data := marshal(t, map[string][]*geojson.Feature{
+		"water": {feature(sea, nil), feature(bay, nil)},
+	})
+	out, err := New(st, 256).Render(data, 10, Subtile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blue := [3]uint32{0, 0, 255}
+	if got := pixel(t, out, 100, 100); got != blue { // x=1600/4096*256, inside sea and bay
+		t.Errorf("overlap of sea and bay = %v, want blue (not cancelled out)", got)
+	}
+	if got := pixel(t, out, 40, 40); got == blue { // inside the sea's land hole only
+		t.Errorf("the land hole should stay unfilled, got %v", got)
+	}
+	if got := pixel(t, out, 200, 200); got != blue {
+		t.Errorf("open sea = %v, want blue", got)
+	}
+}

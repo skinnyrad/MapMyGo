@@ -20,14 +20,20 @@ import (
 )
 
 // ReadOcean reads water polygons from a shapefile, or from a zip file that
-// contains one, and adds the sea to the features for the OSM input area.
+// contains one, and adds the sea to the features for the OSM input area. Call it
+// after the PBF inputs are read.
 //
-// In the water-polygon files, the first ring is the world's outline and every
-// other ring is land. The sea is therefore the outline minus the land, so the
-// sea inside any area is that area's rectangle with the land rings that overlap
-// it cut out as holes. The area is split into zoom-6 cells so that each piece
-// stays small. Coordinates are read as degrees or as Web Mercator metres.
-// Call it after the PBF inputs are read.
+// Two kinds of file are understood. OSM's water polygons (and any file like
+// them) hold many ordinary polygons, each a piece of sea with its islands as
+// holes; each one that overlaps the input area becomes a sea feature. They have
+// the coastline's full detail. Natural Earth's ocean file instead holds one
+// shape: the outline of the world with every landmass as a hole. The sea inside
+// the area is then the area's rectangle with the land that overlaps it cut out,
+// and the area is split into zoom-6 cells so each piece stays small. That file
+// is generalised for a 1:10 million map, so narrow land such as a barrier island
+// is lost in it: use OSM's water polygons when the coast matters.
+//
+// Coordinates are read as degrees or as Web Mercator metres.
 func (d *Data) ReadOcean(path string, st *progress.Stage) (int, error) {
 	shpPath, cleanup, err := locateShapefile(path)
 	if err != nil {
@@ -49,30 +55,47 @@ func (d *Data) ReadOcean(path string, st *progress.Stage) (int, error) {
 	project := projector(r.BBox())
 	area := padBound(d.worldBox(), splitPad)
 	var land []landRing
+	direct := 0
 	for r.Next() {
 		st.Add(1)
 		_, shape := r.Shape()
 		poly, ok := shape.(*shp.Polygon)
-		if !ok {
+		if !ok || !intersects(shapeBound(poly.Box, project), area) {
 			continue
 		}
-		land = append(land, landRings(poly, project, area)...)
+		rings := shapeRings(poly, project)
+		if isWorldOutline(rings) {
+			// Natural Earth style: the first ring is the world, the rest is land.
+			for _, ring := range rings[1:] {
+				if intersects(ring.box, area) {
+					land = append(land, ring)
+				}
+			}
+			continue
+		}
+		direct += d.addWaterPolygons(kind, rings, area)
 	}
 	if err := r.Err(); err != nil {
 		return 0, fmt.Errorf("%s: %w", path, err)
 	}
-	return d.addSea(kind, area, land), nil
+	if len(land) == 0 {
+		return direct, nil
+	}
+	return direct + d.addSea(kind, area, land), nil
 }
 
-// landRing is one land ring from the water-polygon file, with its bounds.
-type landRing struct {
-	pts []orb.Point
-	box orb.Bound
+// shapeBound converts a shapefile box to a world-coordinate bound.
+func shapeBound(b shp.Box, project func(x, y float64) orb.Point) orb.Bound {
+	a, c := project(b.MinX, b.MinY), project(b.MaxX, b.MaxY)
+	return orb.Bound{
+		Min: orb.Point{math.Min(a[0], c[0]), math.Min(a[1], c[1])},
+		Max: orb.Point{math.Max(a[0], c[0]), math.Max(a[1], c[1])},
+	}
 }
 
-// landRings returns the land rings of a shape that overlap area. The first
-// ring of the file is the world outline, which is not land, so it is skipped.
-func landRings(p *shp.Polygon, project func(x, y float64) orb.Point, area orb.Bound) []landRing {
+// shapeRings returns the rings of a shape in world coordinates. Outer rings are
+// clockwise in the file, which is positive here (see signedArea).
+func shapeRings(p *shp.Polygon, project func(x, y float64) orb.Point) []landRing {
 	var out []landRing
 	for i := 0; i < len(p.Parts); i++ {
 		start := int(p.Parts[i])
@@ -84,16 +107,52 @@ func landRings(p *shp.Polygon, project func(x, y float64) orb.Point, area orb.Bo
 		for _, pt := range p.Points[start:end] {
 			ring = append(ring, project(pt.X, pt.Y))
 		}
-		if len(ring) < 4 || (i == 0 && signedArea(ring) > 0) {
+		if len(ring) < 4 {
 			continue
 		}
-		b := orb.Ring(ring).Bound()
-		if !intersects(b, area) {
-			continue
-		}
-		out = append(out, landRing{pts: ring, box: b})
+		out = append(out, landRing{pts: ring, box: orb.Ring(ring).Bound()})
 	}
 	return out
+}
+
+// isWorldOutline reports whether a shape is a world outline with land cut out:
+// one outer ring that spans most of the world, and holes.
+func isWorldOutline(rings []landRing) bool {
+	if len(rings) < 2 || signedArea(rings[0].pts) <= 0 {
+		return false
+	}
+	b := rings[0].box
+	return b.Max[0]-b.Min[0] > 0.9 && b.Max[1]-b.Min[1] > 0.5
+}
+
+// addWaterPolygons adds each outer ring that overlaps area as a sea polygon,
+// with the holes of the shape that lie inside it as islands. It returns the
+// number added.
+func (d *Data) addWaterPolygons(kind uint8, rings []landRing, area orb.Bound) int {
+	added := 0
+	for _, outer := range rings {
+		if signedArea(outer.pts) <= 0 || !intersects(outer.box, area) {
+			continue
+		}
+		poly := orb.Polygon{orb.Ring(outer.pts)}
+		for _, h := range rings {
+			if signedArea(h.pts) > 0 || !intersects(h.box, outer.box) || !planar.RingContains(orb.Ring(outer.pts), h.pts[0]) {
+				continue
+			}
+			poly = append(poly, orb.Ring(h.pts))
+		}
+		b := outer.box
+		box := [4]float32{float32(b.Min[0]), float32(b.Min[1]), float32(b.Max[0]), float32(b.Max[1])}
+		d.mem = append(d.mem, memFeature{Kind: kind, Box: box, Geom: poly})
+		added++
+	}
+	return added
+}
+
+// landRing is one land ring from the water-polygon file, with its bounds.
+type landRing struct {
+	pts []orb.Point
+	box orb.Bound
 }
 
 // addSea adds one sea feature per zoom-6 cell that overlaps area and is not

@@ -10,6 +10,7 @@
 *.mbtiles-shm
 *.pmtiles
 *.shp
+*.zip
 *.dbf
 *.shx
 *.geojson

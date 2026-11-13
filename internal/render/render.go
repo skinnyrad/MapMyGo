@@ -115,22 +115,25 @@ func (r *Renderer) Render(tile []byte, z int, sub Subtile, neighbors ...Neighbor
 				dc.SetLineWidth(size / referenceSize)
 				dc.Stroke()
 			}
+			// Each feature is filled on its own: filling a whole layer as one
+			// even-odd path would cancel wherever two features overlap, and
+			// they do overlap (OSM water over the ocean polygon, for one).
+			// Even-odd within a feature still cuts out its holes.
 			for _, f := range layer.Features {
 				gt := GeomType(f.Geometry)
 				if gt != "Polygon" || !matches(l, f, gt, zoom) {
 					continue
 				}
-				addPolygons(dc, f.Geometry, xf)
+				fp := paint
 				if dyn {
-					fp, err := l.PaintFor(zoom, style.Feature{Properties: f.Properties, GeomType: gt, Zoom: zoom})
+					var err error
+					fp, err = l.PaintFor(zoom, style.Feature{Properties: f.Properties, GeomType: gt, Zoom: zoom})
 					if err != nil {
 						return nil, err
 					}
-					flush(fp)
 				}
-			}
-			if !dyn {
-				flush(paint)
+				addPolygons(dc, f.Geometry, xf)
+				flush(fp)
 			}
 
 		case "line":
