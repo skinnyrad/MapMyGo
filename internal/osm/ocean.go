@@ -189,7 +189,11 @@ func (sf *shapefile) rings(i int, project func(x, y float64) orb.Point, area orb
 	if i+1 < len(sf.offsets) {
 		end = sf.offsets[i+1] - 8
 	}
-	rec := sf.m[sf.offsets[i]:end]
+	return recordRings(sf.m[sf.offsets[i]:end], i, project, area)
+}
+
+// recordRings is rings for one record's content, which is record number i+1.
+func recordRings(rec []byte, i int, project func(x, y float64) orb.Point, area orb.Bound) ([]landRing, error) {
 	if len(rec) < 44 || !isPolygonType(binary.LittleEndian.Uint32(rec)) {
 		return nil, nil
 	}

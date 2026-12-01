@@ -12,6 +12,7 @@ var configFlagNames = []string{"config", "load-config", "save-config", "generate
 
 // shorthands maps a long flag name to its one-letter alias.
 var shorthands = map[string]string{
+	"all":             "a",
 	"config":          "c",
 	"output":          "o",
 	"load-config":     "l",

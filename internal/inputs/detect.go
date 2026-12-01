@@ -3,7 +3,9 @@ package inputs
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,7 +20,12 @@ const (
 	Shapefile Kind = "shapefile" // ocean/water polygons, as .shp or a zip containing one
 	MBTiles   Kind = "mbtiles"
 	PMTiles   Kind = "pmtiles"
+	GeoJSON   Kind = "geojson" // recognised so it can be described; not read as an input
 )
+
+// ErrUnrecognised is wrapped by the error Detect returns for a file that is
+// not any known kind, as opposed to one that cannot be read.
+var ErrUnrecognised = errors.New("unrecognised file")
 
 const maxHeaderBlob = 64 * 1024
 
@@ -44,7 +51,7 @@ func Detect(path string) (Kind, error) {
 		if hasShapefile(path) {
 			return Shapefile, nil
 		}
-		return "", fmt.Errorf("%s: zip file does not contain a shapefile", path)
+		return "", fmt.Errorf("%s: zip file does not contain a shapefile: %w", path, ErrUnrecognised)
 	case len(head) >= 4 && binary.BigEndian.Uint32(head) == 9994:
 		return Shapefile, nil
 	}
@@ -55,7 +62,13 @@ func Detect(path string) (Kind, error) {
 	if isPBF(f) {
 		return PBF, nil
 	}
-	return "", fmt.Errorf("%s: unrecognised file (expected an .osm.pbf, a shapefile or zip of one, an MBTiles file, or a PMTiles file)", path)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	if isGeoJSON(f) {
+		return GeoJSON, nil
+	}
+	return "", fmt.Errorf("%s: unrecognised file (expected an .osm.pbf, a shapefile or zip of one, an MBTiles file, or a PMTiles file): %w", path, ErrUnrecognised)
 }
 
 // Require checks that path is one of the wanted kinds and returns its kind.
@@ -109,6 +122,22 @@ func hasShapefile(path string) bool {
 	defer zr.Close()
 	for _, f := range zr.File {
 		if strings.EqualFold(f.Name[strings.LastIndex(f.Name, ".")+1:], "shp") {
+			return true
+		}
+	}
+	return false
+}
+
+// isGeoJSON checks that the start of r is a JSON object that looks like GeoJSON.
+func isGeoJSON(r io.Reader) bool {
+	buf, _ := io.ReadAll(io.LimitReader(r, 64*1024))
+	buf = bytes.TrimPrefix(buf, []byte("\xef\xbb\xbf"))
+	buf = bytes.TrimLeft(buf, " \t\r\n")
+	if len(buf) == 0 || buf[0] != '{' || !bytes.Contains(buf, []byte(`"type"`)) {
+		return false
+	}
+	for _, w := range []string{"FeatureCollection", `"Feature"`, "GeometryCollection", `"coordinates"`} {
+		if bytes.Contains(buf, []byte(w)) {
 			return true
 		}
 	}

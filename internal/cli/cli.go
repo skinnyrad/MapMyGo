@@ -17,6 +17,7 @@ Commands:
   create          Build a new MBTiles file from OSM PBF files (and optional ocean polygons)
   add             Add data from PBF files or ocean polygons to an existing MBTiles file
   modify          Remove features from an MBTiles file by rule
+  info            Show what is in a file: PBF, ocean polygons, MBTiles, PMTiles, or GeoJSON
 
 Generic flags:
   -h, --help      show a help message
@@ -37,6 +38,8 @@ func Run(args []string) error {
 		return runCreate(args[1:])
 	case "add":
 		return runAdd(args[1:])
+	case "info":
+		return runInfo(args[1:])
 	case "version", "-v", "--version":
 		fmt.Println("mapmygo", version())
 		return nil
