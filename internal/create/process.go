@@ -161,6 +161,12 @@ func Process(job Job, emit func(tiler.Tile) error) error {
 		data.SetOceanArea(*job.OceanArea)
 	}
 
+	// Unzipping the ocean polygons is serial and I/O-bound, so it runs alongside
+	// the PBF reads instead of after them.
+	for _, p := range oceans {
+		data.PrepareOcean(p)
+	}
+
 	// Every input's nodes are read before any input's ways, so a way can use
 	// nodes from a neighbouring file.
 	for _, pass := range []struct {

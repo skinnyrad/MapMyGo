@@ -104,8 +104,9 @@ type memFeature struct {
 
 // Data collects everything read from the input files.
 type Data struct {
-	Dir     string // directory for temporary files
-	Workers int
+	oceanPrep map[string]*oceanPrep // see PrepareOcean
+	Dir       string                // directory for temporary files
+	Workers   int
 
 	nodes  nodeSet
 	inputs int

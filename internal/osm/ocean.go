@@ -36,7 +36,17 @@ import (
 //
 // Coordinates are read as degrees or as Web Mercator metres.
 func (d *Data) ReadOcean(path string, start func(name, unit string, total int64) *progress.Stage) (int, error) {
-	shpPath, cleanup, err := locateShapefile(path, d.Dir, start)
+	var shpPath string
+	var cleanup func()
+	var err error
+	if p := d.oceanPrep[path]; p != nil {
+		// PrepareOcean started the extraction while the PBF was being read.
+		<-p.done
+		delete(d.oceanPrep, path)
+		shpPath, cleanup, err = p.shp, p.cleanup, p.err
+	} else {
+		shpPath, cleanup, err = locateShapefile(path, d.Dir, start)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -109,6 +119,32 @@ func (d *Data) ReadOcean(path string, start func(name, unit string, total int64)
 		return direct, nil
 	}
 	return direct + d.addSea(kind, area, land, start), nil
+}
+
+// oceanPrep is a shapefile being extracted in the background.
+type oceanPrep struct {
+	done    chan struct{}
+	shp     string
+	cleanup func()
+	err     error
+}
+
+// PrepareOcean starts extracting the shapefile in path, if it is zipped, in the
+// background, so that the work overlaps with reading the PBF files. ReadOcean
+// then uses the result. Call it from one goroutine only.
+func (d *Data) PrepareOcean(path string) {
+	if strings.HasSuffix(strings.ToLower(path), ".shp") || d.oceanPrep[path] != nil {
+		return
+	}
+	if d.oceanPrep == nil {
+		d.oceanPrep = map[string]*oceanPrep{}
+	}
+	p := &oceanPrep{done: make(chan struct{})}
+	d.oceanPrep[path] = p
+	go func() {
+		defer close(p.done)
+		p.shp, p.cleanup, p.err = locateShapefile(path, d.Dir, nil)
+	}()
 }
 
 // shapefile is a .shp file mapped into memory, with the position of each record.

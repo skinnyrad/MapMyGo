@@ -286,6 +286,11 @@ func parallelChunks(n, workers, chunk int, st *progress.Stage, fn func(lo, hi in
 // Close releases the memory maps and files.
 func (d *Data) Close() error {
 	var first error
+	// A background extraction that was never used must finish before its
+	// directory is removed.
+	for _, p := range d.oceanPrep {
+		<-p.done
+	}
 	if d.refMap != nil {
 		if err := d.refMap.Unmap(); err != nil && first == nil {
 			first = err
