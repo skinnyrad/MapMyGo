@@ -30,7 +30,8 @@ func runServe(args []string) error {
 	cacheMB := fs.Int("cache-mb", 256, "in-memory cache for rendered tiles, in MB")
 	workers := fs.Int("render-workers", runtime.NumCPU(), "maximum number of tiles rendered at once")
 	tileSize := fs.Int("tile-size", 256, "size of rendered vector tiles in pixels")
-	setUsage(fs, "Usage: mapmygo serve [flags] tiles.mbtiles|tiles.pmtiles", "Serve flags:", "style", "host", "port", "cache-mb", "render-workers", "tile-size")
+	noOverzoom := fs.Bool("no-overzoom", false, "do not render tiles above the file's maxzoom; show the grey no-data tile instead")
+	setUsage(fs, "Usage: mapmygo serve [flags] tiles.mbtiles|tiles.pmtiles", "Serve flags:", "style", "host", "port", "cache-mb", "render-workers", "tile-size", "no-overzoom")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -78,6 +79,7 @@ func runServe(args []string) error {
 		TileSize:      *tileSize,
 		CacheBytes:    int64(*cacheMB) << 20,
 		RenderWorkers: *workers,
+		NoOverzoom:    *noOverzoom,
 	})
 	if err != nil {
 		return err
@@ -95,6 +97,7 @@ func runServe(args []string) error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.ListenAndServe() }()
 	slog.Info("serving tiles", "url", fmt.Sprintf("http://%s/tiles/{z}/{x}/{y}", httpSrv.Addr))
+	slog.Info("map viewer", "url", fmt.Sprintf("http://%s/", httpSrv.Addr))
 
 	select {
 	case err := <-errCh:

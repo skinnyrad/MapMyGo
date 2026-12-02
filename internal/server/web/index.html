@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MapMyGo</title>
+<link rel="stylesheet" href="/static/leaflet/leaflet.css">
+<style>
+  html, body, #map { height: 100%; margin: 0; }
+  #err { position: absolute; z-index: 1000; top: 10px; left: 50px; background: #fee; padding: 6px 10px; font: 14px sans-serif; display: none; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="err"></div>
+<script src="/static/leaflet/leaflet.js"></script>
+<script>
+(async () => {
+  let tj;
+  try {
+    tj = await (await fetch('/tilejson.json')).json();
+  } catch (e) {
+    const el = document.getElementById('err');
+    el.textContent = 'Failed to load /tilejson.json: ' + e;
+    el.style.display = 'block';
+    return;
+  }
+  document.title = tj.name ? tj.name + ' – MapMyGo' : 'MapMyGo';
+
+  const tileSize = tj.tileSize || 256;
+  // Leaflet requests z + zoomOffset, so 512px tiles need a -1 offset and
+  // every zoom limit shifts up by the same amount.
+  const off = -Math.log2(tileSize / 256);
+  const nativeMin = tj.minzoom - off, nativeMax = tj.maxzoom - off;
+
+  // Always allow zooming to 20 so you can see where tiles stop being served
+  // (grey) even when the server is started with --no-overzoom.
+  const hardMax = 20 - off;
+  const map = L.map('map', { minZoom: nativeMin, maxZoom: hardMax });
+  L.tileLayer(tj.tiles[0], {
+    tileSize, zoomOffset: off,
+    // No maxNativeZoom: past the data's maxzoom the server re-renders
+    // overzoomed tiles, whereas Leaflet would just stretch the last tile.
+    minZoom: nativeMin, maxZoom: hardMax,
+    attribution: tj.attribution || '',
+  }).addTo(map);
+  L.control.scale().addTo(map);
+
+  // Restore view from #zoom/lat/lng, otherwise fit the data bounds.
+  const m = location.hash.match(/^#(\d+)\/(-?[\d.]+)\/(-?[\d.]+)$/);
+  if (m) {
+    map.setView([+m[2], +m[3]], +m[1]);
+  } else if (tj.bounds) {
+    const [w, s, e, n] = tj.bounds;
+    map.fitBounds([[s, w], [n, e]]);
+  } else {
+    map.setView([0, 0], nativeMin);
+  }
+  map.on('moveend', () => {
+    const c = map.getCenter();
+    history.replaceState(null, '', `#${map.getZoom()}/${c.lat.toFixed(5)}/${c.lng.toFixed(5)}`);
+  });
+})();
+</script>
+</body>
+</html>

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/paulmach/orb"
@@ -190,6 +191,25 @@ func TestVectorTilesRenderToPNG(t *testing.T) {
 
 	if resp := get(t, ts.URL+"/tiles/3/0/0"); resp.StatusCode != http.StatusOK {
 		t.Errorf("absent vector tile: status = %d, want 200 placeholder", resp.StatusCode)
+	}
+}
+
+func TestViewer(t *testing.T) {
+	path := writeFixture(t, "pbf", []fixtureTile{{0, 0, 0, gzipped(t, sampleMVT(t))}})
+	ts, _ := newTestServer(t, path)
+
+	for _, tc := range []struct{ path, ctype string }{
+		{"/", "text/html"},
+		{"/static/leaflet/leaflet.js", "javascript"},
+		{"/static/leaflet/leaflet.css", "text/css"},
+	} {
+		resp := get(t, ts.URL+tc.path)
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%s: status = %d", tc.path, resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, tc.ctype) {
+			t.Errorf("%s: content-type = %q, want %q", tc.path, ct, tc.ctype)
+		}
 	}
 }
 

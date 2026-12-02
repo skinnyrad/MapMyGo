@@ -30,6 +30,7 @@ type Config struct {
 	TileSize      int              // size of raster output and placeholders; defaults to 256
 	CacheBytes    int64
 	RenderWorkers int
+	NoOverzoom    bool // serve the placeholder above the source's maxzoom instead of re-rendering
 }
 
 type Server struct {
@@ -41,6 +42,7 @@ type Server struct {
 	cache       *cache.LRU[string, []byte]
 	group       singleflight.Group
 	sem         chan struct{}
+	noOverzoom  bool
 }
 
 func New(cfg Config) (*Server, error) {
@@ -71,6 +73,7 @@ func New(cfg Config) (*Server, error) {
 		placeholder: placeholder,
 		cache:       cache.NewLRU[string, []byte](int(cfg.CacheBytes)),
 		sem:         make(chan struct{}, workers),
+		noOverzoom:  cfg.NoOverzoom,
 	}, nil
 }
 
@@ -80,6 +83,7 @@ func (s *Server) Router() *gin.Engine {
 	r.Use(gin.Recovery(), gin.Logger())
 	r.GET("/tiles/:z/:x/:y", s.tile)
 	r.GET("/tilejson.json", s.tileJSON)
+	registerViewer(r)
 	return r
 }
 
@@ -93,7 +97,7 @@ func (s *Server) tile(c *gin.Context) {
 		c.String(http.StatusBadRequest, err.Error())
 		return
 	}
-	if z < s.meta.MinZoom {
+	if z < s.meta.MinZoom || (s.noOverzoom && z > s.meta.MaxZoom) {
 		s.writePlaceholder(c)
 		return
 	}
@@ -298,6 +302,7 @@ func (s *Server) tileJSON(c *gin.Context) {
 		"minzoom":  s.meta.MinZoom,
 		"maxzoom":  s.meta.MaxZoom,
 		"bounds":   s.meta.Bounds,
+		"tileSize": s.tileSize, // non-standard; lets the viewer set Leaflet's tileSize
 	}
 	if s.meta.Attribution != "" {
 		doc["attribution"] = s.meta.Attribution
