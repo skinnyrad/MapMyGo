@@ -6,21 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
-	"syscall"
 	"time"
 
 	"mapmygo/internal/classify"
 	"mapmygo/internal/config"
-	"mapmygo/internal/inputs"
 	"mapmygo/internal/mbtiles"
 	"mapmygo/internal/osm"
 	"mapmygo/internal/progress"
@@ -44,158 +37,12 @@ type Options struct {
 // Run builds the MBTiles file. It fails if Output already exists.
 func Run(opts Options) error {
 	cfg := opts.Config
-	workers := cfg.Workers
-	if workers <= 0 {
-		workers = runtime.NumCPU()
-	}
 	start := time.Now()
-
-	// The memory limit is a soft target: the garbage collector works harder as
-	// the heap nears it. Node and reference data live in memory-mapped files, so
-	// they are paged by the operating system rather than held in the heap.
-	limit := cfg.MemoryLimitGB
-	if limit <= 0 {
-		limit = config.Default().MemoryLimitGB
-	}
-	debug.SetMemoryLimit(int64(limit) << 30)
-
-	var pbfs, oceans []string
-	for _, p := range opts.Inputs {
-		k, err := inputs.Detect(p)
-		if err != nil {
-			return err
-		}
-		switch k {
-		case inputs.PBF:
-			pbfs = append(pbfs, p)
-		case inputs.Shapefile:
-			oceans = append(oceans, p)
-		default:
-			return fmt.Errorf("%s: %s is not a valid create input", p, k)
-		}
-	}
-	if len(pbfs) == 0 && len(oceans) == 0 {
-		return fmt.Errorf("no inputs given")
-	}
 	if _, err := os.Stat(cfg.Output); err == nil {
 		return fmt.Errorf("%s already exists", cfg.Output)
 	}
 
-	parent, err := planDisk(cfg, pbfs, opts.IgnoreStorageLimit)
-	if err != nil {
-		return err
-	}
-
-	// Whatever way the run ends (success, error, panic on this goroutine, Ctrl-C,
-	// terminal closed, SIGTERM), the temporary files are removed and so is a
-	// half-written output file. Only a kill -9 or a power cut can leave them.
-	var outputStarted atomic.Bool
-	finished := false
-	var once sync.Once
-	var tempDir string
-	abort := func() {
-		once.Do(func() {
-			if tempDir != "" {
-				if opts.KeepTemp {
-					fmt.Fprintf(os.Stderr, "leaving temporary files in %s\n", tempDir)
-				} else {
-					removeAll(tempDir)
-				}
-			}
-			if outputStarted.Load() && !finished {
-				removeOutput(cfg.Output)
-			}
-		})
-	}
-	interrupts := make(chan os.Signal, 1)
-	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(interrupts)
-	tempDir, err = os.MkdirTemp(parent, "mmg-create-")
-	if err != nil {
-		return err
-	}
-	defer abort()
-	go func() {
-		if sig, ok := <-interrupts; ok {
-			fmt.Fprintf(os.Stderr, "\ninterrupted (%v), cleaning up\n", sig)
-			abort()
-			code := 130
-			if s, ok := sig.(syscall.Signal); ok {
-				code = 128 + int(s)
-			}
-			os.Exit(code)
-		}
-	}()
-	fmt.Fprintf(os.Stderr, "temporary files: %s\nmemory limit: %d GB, workers: %d\n", tempDir, limit, workers)
-
-	data, err := osm.NewData(tempDir, workers)
-	if err != nil {
-		return err
-	}
-	data.SetMemoryBudget(int64(limit) << 30)
-	defer data.Close()
-
-	// Every input's nodes are read before any input's ways, so a way can use
-	// nodes from a neighbouring file.
-	for _, pass := range []struct {
-		name string
-		fn   func(*osm.Data, string, *progress.Stage) error
-	}{
-		{"pass 1 of 3: relations", (*osm.Data).ReadRelations},
-		{"pass 2 of 3: nodes", (*osm.Data).ReadNodes},
-		{"pass 3 of 3: ways", (*osm.Data).ReadWays},
-	} {
-		for _, p := range pbfs {
-			if err := readPass(data, p, pass.name, pass.fn); err != nil {
-				return err
-			}
-		}
-	}
-	st := progress.Start("finishing reads", "items", 0)
-	if err := data.Finalize(); err != nil {
-		st.Finish()
-		return err
-	}
-	st.Finish()
-	// Node ids become positions here, either by sweeping the node files or, when
-	// they were looked up while reading, by checking the result. The node files
-	// are not needed after that, so their disk space is returned before the tiles
-	// are written.
-	if err := data.Resolve(progress.Start); err != nil {
-		return err
-	}
-	if err := data.ReleaseNodes(); err != nil {
-		return err
-	}
-	// Drawing reads each way's references from wherever they are in the file. When
-	// the file is too big for memory, put them in location order first.
-	if err := data.Reorder(progress.Start); err != nil {
-		return err
-	}
-
-	for _, p := range oceans {
-		n, err := data.ReadOcean(p, progress.Start)
-		fmt.Fprintf(os.Stderr, "    %d polygons overlap the input area\n", n)
-		if err != nil {
-			return err
-		}
-	}
-
-	st = progress.Start("assembling multipolygons", "relations", int64(data.RelationCount()))
-	if err := data.BuildRelations(st); err != nil {
-		st.Finish()
-		return err
-	}
-	st.Finish()
-
-	enabled, minZoom, floor, area := kindOptions(cfg)
-	outputStarted.Store(true)
-	db, err := mbtiles.CreateBulk(cfg.Output)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
+	var db *mbtiles.DB
 	batch := make([]mbtiles.Tile, 0, cfg.BatchSize)
 	written := int64(0)
 	flush := func() error {
@@ -210,19 +57,43 @@ func Run(opts Options) error {
 		return nil
 	}
 
-	tileStart := time.Now()
-	_, err = tiler.Generate(data, tiler.Options{
-		MinZoom:     cfg.MinZoom,
-		MaxZoom:     cfg.MaxZoom,
-		Workers:     workers,
-		KindEnabled: enabled,
-		KindMinZoom: minZoom,
-		KindFloor:   floor,
-		KindArea:    area,
-		StartStage: func(total int64) *progress.Stage {
-			return progress.Start("writing tiles", "jobs", total)
+	var tileStart time.Time
+	err := Process(Job{
+		Inputs:             opts.Inputs,
+		Config:             cfg,
+		TempPrefix:         "mmg-create-",
+		KeepTemp:           opts.KeepTemp,
+		IgnoreStorageLimit: opts.IgnoreStorageLimit,
+		Begin: func(Result) (err error) {
+			tileStart = time.Now()
+			db, err = mbtiles.CreateBulk(cfg.Output)
+			return err
 		},
-		Report: os.Stderr,
+		// A half-written output file is removed.
+		OnAbort: func() {
+			removeOutput(cfg.Output)
+		},
+		Finish: func(res Result) error {
+			if err := flush(); err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "    %d tiles written in %s\n", written, time.Since(tileStart).Round(time.Second))
+
+			st := progress.Start("indexing tiles", "", 0)
+			if err := db.Finish(); err != nil {
+				st.Finish()
+				return err
+			}
+			st.Finish()
+
+			st = progress.Start("writing metadata", "", 0)
+			defer st.Finish()
+			meta, err := metadata(cfg, res)
+			if err != nil {
+				return err
+			}
+			return db.SetMetadata(meta)
+		},
 	}, func(t tiler.Tile) error {
 		batch = append(batch, mbtiles.Tile{Z: t.Z, X: t.X, Y: t.Y, Data: t.Data})
 		if len(batch) >= cfg.BatchSize {
@@ -230,33 +101,12 @@ func Run(opts Options) error {
 		}
 		return nil
 	})
+	if db != nil {
+		db.Close()
+	}
 	if err != nil {
 		return err
 	}
-	if err := flush(); err != nil {
-		return err
-	}
-	fmt.Fprintf(os.Stderr, "    %d tiles written in %s\n", written, time.Since(tileStart).Round(time.Second))
-
-	st = progress.Start("indexing tiles", "", 0)
-	if err := db.Finish(); err != nil {
-		st.Finish()
-		return err
-	}
-	st.Finish()
-
-	st = progress.Start("writing metadata", "", 0)
-	meta, err := metadata(cfg, data, enabled, minZoom)
-	if err != nil {
-		st.Finish()
-		return err
-	}
-	if err := db.SetMetadata(meta); err != nil {
-		st.Finish()
-		return err
-	}
-	st.Finish()
-	finished = true
 	fmt.Fprintf(os.Stderr, "done: %s in %s%s\n", cfg.Output, time.Since(start).Round(time.Second), progress.Cores(progress.CPUTime(), time.Since(start)))
 	return nil
 }
@@ -407,50 +257,60 @@ func kindOptions(cfg config.Config) (enabled []bool, minZoom, floor []int, area 
 	return enabled, minZoom, floor, area
 }
 
-// metadata builds the MBTiles metadata, including the vector_layers list that
-// clients and the style system use to see what each layer contains.
-func metadata(cfg config.Config, data *osm.Data, enabled []bool, minZoom []int) (map[string]string, error) {
-	type layerInfo struct {
-		id      string
-		minZoom int
-		maxZoom int
-		fields  map[string]string
-	}
-	layers := map[string]*layerInfo{}
+// LayerInfo describes one vector layer as listed in the metadata's vector_layers.
+type LayerInfo struct {
+	ID      string
+	MinZoom int
+	MaxZoom int
+	Fields  map[string]string
+}
+
+// Layers returns the vector layers that the settings in res and cfg produce,
+// sorted by id.
+func Layers(cfg config.Config, res Result) []LayerInfo {
+	layers := map[string]*LayerInfo{}
 	for i, k := range classify.Kinds {
-		if !enabled[i] {
+		if !res.Enabled[i] {
 			continue
 		}
 		l := layers[k.Layer]
 		if l == nil {
-			l = &layerInfo{id: k.Layer, minZoom: cfg.MaxZoom, fields: map[string]string{"class": "String"}}
+			l = &LayerInfo{ID: k.Layer, MinZoom: cfg.MaxZoom, Fields: map[string]string{"class": "String"}}
 			layers[k.Layer] = l
 		}
-		l.minZoom = min(l.minZoom, minZoom[i])
-		l.maxZoom = cfg.MaxZoom
+		l.MinZoom = min(l.MinZoom, res.MinZoom[i])
+		l.MaxZoom = cfg.MaxZoom
 		switch k.Layer {
 		case "boundary":
-			l.fields["admin_level"] = "Number"
+			l.Fields["admin_level"] = "Number"
 		case "poi", "place", "mountain_peak", "aerodrome_label":
-			l.fields["name"] = "String"
+			l.Fields["name"] = "String"
 		case "housenumber":
-			l.fields["housenumber"] = "String"
+			l.Fields["housenumber"] = "String"
 		}
 	}
-
 	ids := make([]string, 0, len(layers))
 	for id := range layers {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	var vectorLayers []map[string]any
+	out := make([]LayerInfo, 0, len(ids))
 	for _, id := range ids {
-		l := layers[id]
+		out = append(out, *layers[id])
+	}
+	return out
+}
+
+// metadata builds the MBTiles metadata, including the vector_layers list that
+// clients and the style system use to see what each layer contains.
+func metadata(cfg config.Config, res Result) (map[string]string, error) {
+	var vectorLayers []map[string]any
+	for _, l := range Layers(cfg, res) {
 		vectorLayers = append(vectorLayers, map[string]any{
-			"id":      l.id,
-			"fields":  l.fields,
-			"minzoom": l.minZoom,
-			"maxzoom": l.maxZoom,
+			"id":      l.ID,
+			"fields":  l.Fields,
+			"minzoom": l.MinZoom,
+			"maxzoom": l.MaxZoom,
 		})
 	}
 	jsonBlob, err := json.Marshal(map[string]any{"vector_layers": vectorLayers})
@@ -459,8 +319,8 @@ func metadata(cfg config.Config, data *osm.Data, enabled []bool, minZoom []int) 
 	}
 
 	bounds := "-180.0,-85.0511,180.0,85.0511"
-	if data.HasBounds() {
-		b := data.Bounds
+	if res.HasBounds {
+		b := res.Bounds
 		bounds = fmt.Sprintf("%.7f,%.7f,%.7f,%.7f", b[0], b[1], b[2], b[3])
 	}
 	return map[string]string{

@@ -34,6 +34,12 @@ type rect struct{ x0, x1, y0, y1 int }
 func (r rect) width() int  { return r.x1 - r.x0 + 1 }
 func (r rect) height() int { return r.y1 - r.y0 + 1 }
 
+// intersect returns the tiles in both r and o. ok is false when there are none.
+func (r rect) intersect(o rect) (rect, bool) {
+	out := rect{max(r.x0, o.x0), min(r.x1, o.x1), max(r.y0, o.y0), min(r.y1, o.y1)}
+	return out, out.x0 <= out.x1 && out.y0 <= out.y1
+}
+
 // at returns the same area as tiles at a deeper zoom, d levels down.
 func (r rect) at(d int) rect {
 	return rect{r.x0 << d, ((r.x1 + 1) << d) - 1, r.y0 << d, ((r.y1 + 1) << d) - 1}
@@ -201,10 +207,9 @@ func planBucket(src Source, opts Options, list []uint32, bz, bx, by, limit int) 
 			own.desc = fmt.Sprintf("cell z%d (%d,%d) zoom %d", cz, cx, cy, cz)
 			jobs = append(jobs, own)
 		}
-		maxIdx := 1<<(cz+1) - 1
 		var quad [4][]uint32
 		for _, i := range l {
-			tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), cz+1, maxIdx)
+			tx0, tx1, ty0, ty1 := opts.featureTiles(src.Box(int(i)), cz+1)
 			for dx := 0; dx < 2; dx++ {
 				for dy := 0; dy < 2; dy++ {
 					x, y := cx*2+dx, cy*2+dy
@@ -243,7 +248,10 @@ func planRootZoom(src Source, opts Options, list []uint32, z int) []work {
 		if !wanted(src, vis, i, z, unit) {
 			continue
 		}
-		tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, maxIdx)
+		tx0, tx1, ty0, ty1 := opts.featureTiles(src.Box(int(i)), z)
+		if tx1 < tx0 || ty1 < ty0 {
+			continue
+		}
 		bounds.x0, bounds.x1 = min(bounds.x0, tx0), max(bounds.x1, tx1)
 		bounds.y0, bounds.y1 = min(bounds.y0, ty0), max(bounds.y1, ty1)
 	}
@@ -257,7 +265,7 @@ func planRootZoom(src Source, opts Options, list []uint32, z int) []work {
 		if !wanted(src, vis, i, z, unit) {
 			continue
 		}
-		tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, maxIdx)
+		tx0, tx1, ty0, ty1 := opts.featureTiles(src.Box(int(i)), z)
 		for x := tx0; x <= tx1; x++ {
 			for y := ty0; y <= ty1; y++ {
 				weights[(x-bounds.x0)*h+y-bounds.y0]++
@@ -334,7 +342,7 @@ func planRootZoom(src Source, opts Options, list []uint32, z int) []work {
 		if !wanted(src, vis, i, z, unit) {
 			continue
 		}
-		tx0, tx1, ty0, ty1 := tileRange(src.Box(int(i)), z, maxIdx)
+		tx0, tx1, ty0, ty1 := opts.featureTiles(src.Box(int(i)), z)
 		seen = seen[:0]
 		for x := tx0; x <= tx1; x++ {
 			for y := ty0; y <= ty1; y++ {

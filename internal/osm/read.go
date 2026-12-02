@@ -140,6 +140,17 @@ type Data struct {
 	// Bounds of all nodes, in degrees: minLon, minLat, maxLon, maxLat.
 	Bounds [4]float64
 	hasBox bool
+
+	// oceanArea limits ocean polygons when no node was read (see SetOceanArea).
+	oceanArea    [4]float64
+	hasOceanArea bool
+}
+
+// SetOceanArea limits ocean polygons to a box in degrees (west, south, east,
+// north) when the input has no PBF file to take the area from. Without it they
+// cover the whole world.
+func (d *Data) SetOceanArea(b [4]float64) {
+	d.oceanArea, d.hasOceanArea = b, true
 }
 
 // NewData returns an empty collector. Temporary files are written to dir.

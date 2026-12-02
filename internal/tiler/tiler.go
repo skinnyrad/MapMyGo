@@ -76,6 +76,13 @@ type Options struct {
 	// Report, when set, receives a short account of how well the jobs were
 	// balanced over the workers once the stage is done.
 	Report io.Writer
+	// Region, when set, limits the tiles of every zoom above RegionZoom to those
+	// that touch it: a box in world coordinates (minX, minY, maxX, maxY). Zooms up
+	// to RegionZoom are not limited, so a feature that covers the world, such as
+	// the sea, is drawn everywhere at coarse zooms and only inside the region at
+	// fine ones.
+	Region     *[4]float64
+	RegionZoom int
 	// SplitLimit is the job size, as features times zooms, above which a job is
 	// split into smaller ones. Zero chooses it from the amount of work and the
 	// number of workers. Tests set it to force splitting.
@@ -128,7 +135,7 @@ func Generate(src Source, opts Options, emit func(Tile) error) (Stats, error) {
 			rootList = append(rootList, uint32(i))
 		}
 		b := src.Box(i)
-		x0, x1, y0, y1 := tileRange(b, bz, side-1)
+		x0, x1, y0, y1 := opts.featureTiles(b, bz)
 		for bx := x0; bx <= x1; bx++ {
 			for by := y0; by <= y1; by++ {
 				buckets[bx*side+by] = append(buckets[bx*side+by], uint32(i))
@@ -248,7 +255,13 @@ func runJob(w *worker, src Source, opts Options, j work) ([]Tile, int64, error) 
 	enc, comp := w.enc, w.comp
 	src = newGeomCache(src, j.clip)
 	for z := j.zlo; z <= j.zhi; z++ {
-		g := groupTiles(src, z, j.list, j.tilesAt(z), opts.visibility())
+		r := j.tilesAt(z)
+		if lim, ok := opts.regionTiles(z); ok {
+			if r, ok = r.intersect(lim); !ok {
+				continue
+			}
+		}
+		g := groupTiles(src, z, j.list, r, opts.visibility())
 		total += int64(len(g.ids))
 		h := g.r.height()
 		for t := 0; t+1 < len(g.start); t++ {
@@ -269,6 +282,27 @@ func runJob(w *worker, src Source, opts Options, j work) ([]Tile, int64, error) 
 		}
 	}
 	return out, total, nil
+}
+
+// regionTiles returns the block of tiles at zoom z that the region allows. ok is
+// false when z is not limited.
+func (o Options) regionTiles(z int) (r rect, ok bool) {
+	if o.Region == nil || z <= o.RegionZoom {
+		return rect{}, false
+	}
+	b := [4]float32{float32(o.Region[0]), float32(o.Region[1]), float32(o.Region[2]), float32(o.Region[3])}
+	x0, x1, y0, y1 := tileRange(b, z, 1<<z-1)
+	return rect{x0, x1, y0, y1}, true
+}
+
+// featureTiles is tileRange limited to the region. The range is empty (x1 < x0
+// or y1 < y0) when the box is outside it.
+func (o Options) featureTiles(b [4]float32, z int) (x0, x1, y0, y1 int) {
+	x0, x1, y0, y1 = tileRange(b, z, 1<<z-1)
+	if lim, ok := o.regionTiles(z); ok {
+		x0, x1, y0, y1 = max(x0, lim.x0), min(x1, lim.x1), max(y0, lim.y0), min(y1, lim.y1)
+	}
+	return
 }
 
 // tileRange returns the tile index range at zoom z that a box touches, clamped to [0, maxIdx].

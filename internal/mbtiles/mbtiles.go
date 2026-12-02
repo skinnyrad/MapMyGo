@@ -240,6 +240,34 @@ func (d *DB) Get(z, x, y int) (data []byte, ok bool, err error) {
 	return data, true, nil
 }
 
+// GetMany looks up the data of each tile (only its coordinates are used). The
+// results are in the order of tiles; ok[i] is false when tile i is absent. It
+// is much faster than calling Get in a loop: one transaction, one prepared query.
+func (d *DB) GetMany(tiles []Tile) (data [][]byte, ok []bool, err error) {
+	data, ok = make([][]byte, len(tiles)), make([]bool, len(tiles))
+	tx, err := d.db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare("SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer stmt.Close()
+	for i, t := range tiles {
+		err := stmt.QueryRow(t.Z, t.X, (1<<t.Z)-1-t.Y).Scan(&data[i])
+		switch {
+		case err == nil:
+			ok[i] = true
+		case errors.Is(err, sql.ErrNoRows):
+		default:
+			return nil, nil, err
+		}
+	}
+	return data, ok, nil
+}
+
 func (d *DB) write(fn func(*sql.Tx) error) error {
 	tx, err := d.db.Begin()
 	if err != nil {

@@ -102,9 +102,8 @@ type choice struct {
 }
 
 var conflictChoices = []choice{
-	{"Auto (replace; merge when adding ocean polygons)", ""},
+	{"Merge features into the existing tile (default)", ""},
 	{"Replace the whole tile", "replace"},
-	{"Merge features into the existing tile", "merge"},
 	{"Keep the existing tile", "skip"},
 }
 

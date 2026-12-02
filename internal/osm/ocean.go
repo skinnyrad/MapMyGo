@@ -362,11 +362,16 @@ func intersects(a, b orb.Bound) bool {
 // worldBox returns the bounds of the PBF input in world coordinates, or an
 // unbounded box when no PBF input was read.
 func (d *Data) worldBox() orb.Bound {
-	if !d.hasBox {
+	deg := d.Bounds
+	switch {
+	case d.hasBox:
+	case d.hasOceanArea:
+		deg = d.oceanArea
+	default:
 		return orb.Bound{Min: orb.Point{-1, -1}, Max: orb.Point{2, 2}}
 	}
-	a := feature.LonLatToWorld(d.Bounds[0], d.Bounds[3])
-	b := feature.LonLatToWorld(d.Bounds[2], d.Bounds[1])
+	a := feature.LonLatToWorld(deg[0], deg[3])
+	b := feature.LonLatToWorld(deg[2], deg[1])
 	return orb.Bound{Min: orb.Point{min(a[0], b[0]), min(a[1], b[1])}, Max: orb.Point{max(a[0], b[0]), max(a[1], b[1])}}
 }
 
