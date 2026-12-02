@@ -8,12 +8,13 @@ import (
 )
 
 // configFlagNames are the flags added by addConfigFlags, in display order.
-var configFlagNames = []string{"config", "load-config", "save-config", "generate-config"}
+var configFlagNames = []string{"config", "default-config", "load-config", "save-config", "generate-config"}
 
 // shorthands maps a long flag name to its one-letter alias.
 var shorthands = map[string]string{
 	"all":             "a",
 	"config":          "c",
+	"default-config":  "d",
 	"output":          "o",
 	"load-config":     "l",
 	"save-config":     "s",
@@ -25,6 +26,9 @@ var shorthands = map[string]string{
 // command has any), then the generic flags.
 func setUsage(fs *flag.FlagSet, usage, title string, own ...string) {
 	fs.SetOutput(os.Stdout)
+	showVersion := new(bool)
+	fs.BoolVar(showVersion, "version", false, "show the version of mapmygo")
+	fs.BoolVar(showVersion, "v", false, "show the version of mapmygo")
 	fs.Usage = func() {
 		var config []string
 		for _, n := range configFlagNames {
@@ -69,7 +73,7 @@ func setUsage(fs *flag.FlagSet, usage, title string, own ...string) {
 		}{
 			{title, build(own)},
 			{"Config flags:", build(config)},
-			{"Generic flags:", []row{{"-h, --help", "show a help message"}}},
+			{"Generic flags:", []row{{"-h, --help", "show a help message"}, {"-v, --version", "show the version of mapmygo"}}},
 		}
 		width := 0
 		for _, s := range sections {

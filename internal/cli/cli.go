@@ -64,6 +64,10 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 		if err := fs.Parse(args); err != nil {
 			return nil, err
 		}
+		if f := fs.Lookup("version"); f != nil && f.Value.String() == "true" {
+			fmt.Println("mapmygo", version())
+			return nil, flag.ErrHelp
+		}
 		rest := fs.Args()
 		if len(rest) == 0 {
 			return positional, nil
@@ -76,6 +80,7 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 // configFlags are the config-file flags shared by create, add, and modify.
 type configFlags struct {
 	use, load, save, generate *string
+	defaults                  *bool
 }
 
 func addConfigFlags(fs *flag.FlagSet, generate bool) configFlags {
@@ -84,6 +89,9 @@ func addConfigFlags(fs *flag.FlagSet, generate bool) configFlags {
 		load: stringFlag(fs, "load-config", "l", "open the menu with settings loaded from this YAML file"),
 		save: stringFlag(fs, "save-config", "s", "save the final settings to this YAML file"),
 	}
+	c.defaults = new(bool)
+	fs.BoolVar(c.defaults, "default-config", false, "run with the default settings, without opening the menu")
+	fs.BoolVar(c.defaults, "d", false, "run with the default settings, without opening the menu")
 	if generate {
 		c.generate = stringFlag(fs, "generate-config", "g", "open the menu and save a config file, without any input files")
 	}
@@ -108,6 +116,9 @@ func (c configFlags) config() (config.Config, error) {
 	if *c.use != "" && *c.load != "" {
 		return config.Config{}, errors.New("use --config or --load-config, not both")
 	}
+	if *c.defaults && (*c.use != "" || *c.load != "" || c.generating()) {
+		return config.Config{}, errors.New("--default-config cannot be combined with --config, --load-config, or --generate-config")
+	}
 	if c.generating() && *c.use != "" {
 		return config.Config{}, errors.New("--generate-config cannot be combined with --config")
 	}
@@ -120,9 +131,10 @@ func (c configFlags) config() (config.Config, error) {
 	return config.Default(), nil
 }
 
-// menu reports whether the menu should open: always, except with --config.
+// menu reports whether the menu should open: always, except with --config
+// or --default-config.
 func (c configFlags) menu() bool {
-	return *c.use == ""
+	return *c.use == "" && !*c.defaults
 }
 
 // saveTo writes cfg to the --save-config file, if one was given.
