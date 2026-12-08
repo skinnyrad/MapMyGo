@@ -8,24 +8,29 @@
 <style>
   html, body, #map { height: 100%; margin: 0; }
   .me-dot { box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; background: #3388ff; box-shadow: 0 0 4px rgba(0,0,0,.5); }
+  #switch { position: absolute; z-index: 1000; top: 10px; right: 10px; background: #fff; padding: 4px 10px; border-radius: 4px; font: 13px sans-serif; box-shadow: 0 0 0 2px rgba(0,0,0,.2); }
   #err { position: absolute; z-index: 1000; top: 10px; left: 50px; background: #fee; padding: 6px 10px; font: 14px sans-serif; display: none; }
 </style>
 </head>
 <body>
 <div id="map"></div>
 <div id="err"></div>
+<div id="switch" style="display:none"><a href="/vector#" id="to-vector">MapLibre</a> · <b>Leaflet</b></div>
 <script src="/static/leaflet/leaflet.js"></script>
 <script>
 (async () => {
+  const errEl = document.getElementById('err');
+  const showErr = msg => { errEl.textContent = msg; errEl.style.display = 'block'; };
+
   let tj;
   try {
     tj = await (await fetch('/tilejson.json')).json();
   } catch (e) {
-    const el = document.getElementById('err');
-    el.textContent = 'Failed to load /tilejson.json: ' + e;
-    el.style.display = 'block';
+    showErr('Failed to load /tilejson.json: ' + e);
     return;
   }
+  // The MapLibre viewer only exists for vector sources.
+  fetch('/vector.json').then(r => { if (r.ok) document.getElementById('switch').style.display = ''; }).catch(() => {});
   document.title = tj.name ? tj.name + ' – MapMyGo' : 'MapMyGo';
 
   const tileSize = tj.tileSize || 256;
@@ -34,93 +39,10 @@
   const off = -Math.log2(tileSize / 256);
   const nativeMin = tj.minzoom - off, nativeMax = tj.maxzoom - off;
 
-  // Always allow zooming to 20 so you can see where tiles stop being served
-  // (grey) even when the server is started with --no-overzoom.
+  // Zoom to 20 even past the data's maxzoom, so you can see where tiles stop
+  // being served (grey) when the server runs with --no-overzoom.
   const hardMax = 20 - off;
-  const map = L.map('map', {
-    minZoom: nativeMin, maxZoom: hardMax,
-    // Continuous zoom: land between levels, glide on wheel/pinch.
-    zoomSnap: 0.25, zoomDelta: 1, wheelPxPerZoomLevel: 25,
-  });
-  // Leaflet rounds the map origin and each tile level's translation to whole
-  // pixels on every zoom frame, which shows up as sideways shimmer during a
-  // continuous zoom (map origin, tile levels, markers). While `subpixel` is set
-  // (during wheel zoom) skip that rounding; it is re-applied when the gesture ends so tiles at rest stay
-  // crisp. Otherwise these match Leaflet's own implementations.
-  let subpixel = false;
-  L.Map.include({
-    _getNewPixelOrigin(center, zoom) {
-      const o = this.project(center, zoom)._subtract(this.getSize()._divideBy(2))._add(this._getMapPanePos());
-      return subpixel ? o : o._round();
-    },
-  });
-  L.Marker.include({
-    update() {
-      if (this._icon && this._map) {
-        // latLngToLayerPoint also rounds the projected point, so project by hand.
-        const map = this._map;
-        this._setPos(subpixel
-          ? map.project(this._latlng)._subtract(map.getPixelOrigin())
-          : map.latLngToLayerPoint(this._latlng).round());
-      }
-      return this;
-    },
-  });
-  L.GridLayer.include({
-    _setZoomTransform(level, center, zoom) {
-      const scale = this._map.getZoomScale(zoom, level.zoom);
-      const translate = level.origin.multiplyBy(scale).subtract(this._map._getNewPixelOrigin(center, zoom));
-      if (L.Browser.any3d) L.DomUtil.setTransform(level.el, translate, scale);
-      else L.DomUtil.setPosition(level.el, translate);
-    },
-  });
-
-  // Smooth wheel/trackpad zoom. Leaflet's own handler runs a separate animated
-  // zoom per burst of events, which looks steppy; instead, accumulate a target
-  // zoom and ease toward it every frame, keeping the point under the cursor
-  // fixed. (Uses Leaflet's internal _move/_moveStart/_moveEnd, as the
-  // smooth-wheel-zoom plugins do.)
-  map.scrollWheelZoom.disable();
-  {
-    const ZOOM_PER_PX = 0.012;  // wheel pixels -> zoom levels; raise to zoom faster
-    const EASE = 0.25;          // fraction of the remaining distance covered per frame
-    let goal = null, anchor, mouse, raf = 0, moving = false, timer = 0;
-
-    const frame = () => {
-      raf = 0;
-      const z = map.getZoom();
-      let nz = z + (goal - z) * EASE;
-      if (Math.abs(goal - nz) < 0.003) nz = goal;
-      const offset = mouse.subtract(map.getSize().divideBy(2));
-      const center = map.unproject(map.project(anchor, nz).subtract(offset), nz);
-      if (!moving) { map._moveStart(true, false); moving = true; subpixel = true; }
-      map._move(center, nz);
-      if (nz !== goal) raf = requestAnimationFrame(frame);
-    };
-    const end = () => {
-      cancelAnimationFrame(raf); raf = 0;
-      goal = null;
-      if (moving) { moving = false; subpixel = false; map._move(map.getCenter(), map.getZoom()); map._moveEnd(true); }
-    };
-    map.getContainer().addEventListener('wheel', e => {
-      e.preventDefault();
-      if (goal === null) {
-        map._stop();
-        goal = map.getZoom();
-        anchor = map.mouseEventToLatLng(e);
-      }
-      goal = Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), goal + L.DomEvent.getWheelDelta(e) * ZOOM_PER_PX));
-      mouse = map.mouseEventToContainerPoint(e);
-      if (!raf) raf = requestAnimationFrame(frame);
-      clearTimeout(timer);
-      timer = setTimeout(end, 150);
-    }, { passive: false });
-  }
-
-  // Wheel/pinch zoom is fractional, but the +/- buttons and keys step a whole
-  // level and land on an integer zoom.
-  map.zoomIn = (d = 1, opts) => map.setZoom(Math.floor(map.getZoom() + 1e-6) + Math.max(1, Math.round(d)), opts);
-  map.zoomOut = (d = 1, opts) => map.setZoom(Math.ceil(map.getZoom() - 1e-6) - Math.max(1, Math.round(d)), opts);
+  const map = L.map('map', { minZoom: nativeMin, maxZoom: hardMax });
   L.tileLayer(tj.tiles[0], {
     tileSize, zoomOffset: off,
     // No maxNativeZoom: past the data's maxzoom the server re-renders
@@ -140,9 +62,16 @@
   } else {
     map.setView([0, 0], nativeMin);
   }
-  // Position marker (always on) plus a button that snaps the map to it.
-  // Geolocation needs https or localhost.
-  const errEl = document.getElementById('err');
+  const syncHash = () => {
+    const c = map.getCenter();
+    history.replaceState(null, '', `#${map.getZoom()}/${c.lat.toFixed(5)}/${c.lng.toFixed(5)}`);
+    document.getElementById('to-vector').href = '/vector' + location.hash;
+  };
+  map.on('moveend', syncHash);
+  syncHash();
+
+  // Position marker (always on once permitted) plus a button that snaps the map
+  // to it. Geolocation needs https or localhost.
   const SNAP_ZOOM = 17 - off;
   let me = null, dot = null, halo = null, snapWhenFound = false;
 
@@ -156,8 +85,6 @@
     me = e.latlng;
     if (!dot) {
       halo = L.circle(me, { radius: e.accuracy, weight: 1, fillOpacity: 0.12, interactive: false }).addTo(map);
-      // An HTML marker (not a vector circleMarker): vector layers are stretched
-      // along with the map during a zoom, so the dot would balloon until it ended.
       dot = L.marker(me, { icon: L.divIcon({ className: 'me-dot', iconSize: [16, 16] }), keyboard: false }).addTo(map);
     } else {
       halo.setLatLng(me).setRadius(e.accuracy);
@@ -168,8 +95,7 @@
   });
   map.on('locationerror', e => {
     snapWhenFound = false;
-    errEl.textContent = 'Location unavailable: ' + e.message;
-    errEl.style.display = 'block';
+    showErr('Location unavailable: ' + e.message);
   });
 
   const LocateControl = L.Control.extend({
@@ -193,11 +119,6 @@
   });
   new LocateControl({ position: 'topleft' }).addTo(map);
   startLocate();
-
-  map.on('moveend', () => {
-    const c = map.getCenter();
-    history.replaceState(null, '', `#${map.getZoom().toFixed(2)}/${c.lat.toFixed(5)}/${c.lng.toFixed(5)}`);
-  });
 })();
 </script>
 </body>

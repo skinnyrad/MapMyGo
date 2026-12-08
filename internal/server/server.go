@@ -30,7 +30,8 @@ type Config struct {
 	TileSize      int              // size of raster output and placeholders; defaults to 256
 	CacheBytes    int64
 	RenderWorkers int
-	NoOverzoom    bool // serve the placeholder above the source's maxzoom instead of re-rendering
+	NoOverzoom    bool   // serve the placeholder above the source's maxzoom instead of re-rendering
+	StyleJSON     []byte // style document served to the vector viewer at /style.json
 }
 
 type Server struct {
@@ -43,6 +44,7 @@ type Server struct {
 	group       singleflight.Group
 	sem         chan struct{}
 	noOverzoom  bool
+	styleJSON   []byte
 }
 
 func New(cfg Config) (*Server, error) {
@@ -74,6 +76,7 @@ func New(cfg Config) (*Server, error) {
 		cache:       cache.NewLRU[string, []byte](int(cfg.CacheBytes)),
 		sem:         make(chan struct{}, workers),
 		noOverzoom:  cfg.NoOverzoom,
+		styleJSON:   cfg.StyleJSON,
 	}, nil
 }
 
@@ -83,7 +86,8 @@ func (s *Server) Router() *gin.Engine {
 	r.Use(gin.Recovery(), gin.Logger())
 	r.GET("/tiles/:z/:x/:y", s.tile)
 	r.GET("/tilejson.json", s.tileJSON)
-	registerViewer(r)
+	s.registerVector(r)
+	s.registerViewer(r)
 	return r
 }
 

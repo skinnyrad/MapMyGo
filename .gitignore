@@ -45,3 +45,6 @@ vendor/
 .vscode/
 *.swp
 *~
+
+# ...except the label glyphs embedded in the map viewer
+!internal/server/web/glyphs/**/*.pbf

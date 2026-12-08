@@ -195,6 +195,9 @@ var supportedTypes = map[string]bool{
 }
 
 // Default returns the style embedded in the binary.
+// DefaultJSON returns the built-in style document as embedded.
+func DefaultJSON() []byte { return defaultStyle }
+
 func Default() (*Style, error) {
 	return Parse(defaultStyle)
 }

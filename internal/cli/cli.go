@@ -13,7 +13,7 @@ import (
 const usageText = `Usage: mapmygo <command> [flags] [files...]
 
 Commands:
-  serve           Serve tiles from an MBTiles or PMTiles file over HTTP
+  serve           Serve an MBTiles or PMTiles file over HTTP: PNG and vector tiles, plus a map viewer
   create          Build a new MBTiles file from OSM PBF files (and optional ocean polygons)
   add             Add data from PBF files or ocean polygons to an existing MBTiles file
   modify          Remove features from an MBTiles file by rule

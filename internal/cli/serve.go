@@ -62,6 +62,7 @@ func runServe(args []string) error {
 	)
 
 	var renderer *render.Renderer
+	var styleJSON []byte
 	if meta.Format.IsVector() {
 		st, err := loadStyle(*stylePath)
 		if err != nil {
@@ -69,6 +70,9 @@ func runServe(args []string) error {
 		}
 		warnStyle(st, meta)
 		renderer = render.New(st, *tileSize)
+		if styleJSON, err = readStyleJSON(*stylePath); err != nil {
+			return err
+		}
 	} else if *stylePath != "" {
 		slog.Warn("--style ignored: tiles are raster", "format", string(meta.Format))
 	}
@@ -80,6 +84,7 @@ func runServe(args []string) error {
 		CacheBytes:    int64(*cacheMB) << 20,
 		RenderWorkers: *workers,
 		NoOverzoom:    *noOverzoom,
+		StyleJSON:     styleJSON,
 	})
 	if err != nil {
 		return err
@@ -98,6 +103,9 @@ func runServe(args []string) error {
 	go func() { errCh <- httpSrv.ListenAndServe() }()
 	slog.Info("serving tiles", "url", fmt.Sprintf("http://%s/tiles/{z}/{x}/{y}", httpSrv.Addr))
 	slog.Info("map viewer", "url", fmt.Sprintf("http://%s/", httpSrv.Addr))
+	if meta.Format.IsVector() {
+		slog.Info("raster viewer", "url", fmt.Sprintf("http://%s/raster", httpSrv.Addr))
+	}
 
 	select {
 	case err := <-errCh:
@@ -109,6 +117,15 @@ func runServe(args []string) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return httpSrv.Shutdown(shutdownCtx)
+}
+
+// readStyleJSON returns the raw style document that loadStyle parsed, for the
+// vector viewer to hand to MapLibre.
+func readStyleJSON(path string) ([]byte, error) {
+	if path == "" {
+		return style.DefaultJSON(), nil
+	}
+	return os.ReadFile(path)
 }
 
 func loadStyle(path string) (*style.Style, error) {

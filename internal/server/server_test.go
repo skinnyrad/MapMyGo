@@ -96,6 +96,7 @@ func newTestServer(t *testing.T, path string) (*httptest.Server, source.TileSour
 			t.Fatal(err)
 		}
 		cfg.Renderer = render.New(st, 256)
+		cfg.StyleJSON = style.DefaultJSON()
 	}
 	srv, err := New(cfg)
 	if err != nil {
