@@ -24,11 +24,15 @@ import (
 	"mapmygo/internal/style"
 )
 
+// defaultPort is 3857, the EPSG code of Web Mercator, which XYZ tiles use. It is
+// outside the ports that development servers and Kismet (2501, 3501) default to.
+const defaultPort = 3857
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	stylePath := fs.String("style", "", "style JSON used to render vector tiles (default: built-in style)")
 	host := fs.String("host", "127.0.0.1", "address to listen on")
-	port := fs.Int("port", 8080, "port to listen on")
+	port := fs.Int("port", defaultPort, "port to listen on (0 picks a free port)")
 	cacheMB := fs.Int("cache-mb", 256, "in-memory cache for rendered tiles, in MB")
 	workers := fs.Int("render-workers", runtime.NumCPU(), "maximum number of tiles rendered at once")
 	tileSize := fs.Int("tile-size", 256, "size of rendered vector tiles in pixels")
@@ -49,6 +53,9 @@ func runServe(args []string) error {
 	}
 	if *tileSize <= 0 {
 		return usageErr(fs, "--tile-size must be positive")
+	}
+	if *port < 0 || *port > 65535 {
+		return usageErr(fs, "--port must be between 0 and 65535, not %d", *port)
 	}
 	corsOrigin := *cors
 	if strings.EqualFold(corsOrigin, "off") {
@@ -106,8 +113,18 @@ func runServe(args []string) error {
 		return err
 	}
 
+	// Listen before logging any URL, so a busy port is reported at once and
+	// --port 0 shows the port that was picked.
+	ln, err := net.Listen("tcp", net.JoinHostPort(*host, strconv.Itoa(*port)))
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return usageErr(fs, "port %d is already in use; choose another with --port (--port 0 picks a free one)", *port)
+		}
+		return err
+	}
+	defer ln.Close()
+	addr := ln.Addr().String()
 	httpSrv := &http.Server{
-		Addr:              net.JoinHostPort(*host, strconv.Itoa(*port)),
 		Handler:           srv.Router(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -116,11 +133,11 @@ func runServe(args []string) error {
 	defer stop()
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- httpSrv.ListenAndServe() }()
-	slog.Info("serving tiles", "url", fmt.Sprintf("http://%s/tiles/{z}/{x}/{y}", httpSrv.Addr))
-	slog.Info("map viewer", "url", fmt.Sprintf("http://%s/", httpSrv.Addr))
+	go func() { errCh <- httpSrv.Serve(ln) }()
+	slog.Info("serving tiles", "url", fmt.Sprintf("http://%s/tiles/{z}/{x}/{y}", addr))
+	slog.Info("map viewer", "url", fmt.Sprintf("http://%s/", addr))
 	if meta.Format.IsVector() {
-		slog.Info("raster viewer", "url", fmt.Sprintf("http://%s/raster", httpSrv.Addr))
+		slog.Info("raster viewer", "url", fmt.Sprintf("http://%s/raster", addr))
 	}
 
 	select {

@@ -30,7 +30,7 @@ curl -LO https://download.geofabrik.de/north-america/us/alabama-latest.osm.pbf
 #    ...or skip the menu and use the defaults
 ./mapmygo create -d -o alabama.mbtiles alabama-latest.osm.pbf
 
-# 3. Serve it and open http://127.0.0.1:8080/
+# 3. Serve it and open http://127.0.0.1:3857/
 ./mapmygo serve alabama.mbtiles
 ```
 
@@ -55,7 +55,7 @@ Input types are recognised by content, not by file extension. Run `mapmygo <comm
 | Flag | Default | |
 |---|---|---|
 | `--host` | `127.0.0.1` | Address to listen on. Use `0.0.0.0` to serve the network (there is no authentication or TLS) |
-| `--port` | `8080` | Port to listen on |
+| `--port` | `3857` | Port to listen on (`0` picks a free port) |
 | `--style` | built-in | Style JSON used to render vector tiles |
 | `--cors` | `*` | `Access-Control-Allow-Origin` value; `off` disables CORS headers |
 | `--public-url` | from the request | External base URL used in TileJSON and the style |
@@ -123,8 +123,8 @@ Vector tiles can be overzoomed beyond the file's maxzoom, by the server for rast
 
 ### Using it from other applications
 
-- **Leaflet / OpenLayers**: use `http://host:8080/tiles/{z}/{x}/{y}.png`.
-- **MapLibre GL JS**: use `style: "http://host:8080/style.json"`, or add `http://host:8080/vector.json` as a vector source in your own style (you then supply your own glyphs and sprite URLs; both are served here).
+- **Leaflet / OpenLayers**: use `http://host:3857/tiles/{z}/{x}/{y}.png`.
+- **MapLibre GL JS**: use `style: "http://host:3857/style.json"`, or add `http://host:3857/vector.json` as a vector source in your own style (you then supply your own glyphs and sprite URLs; both are served here).
 - **Other origins**: CORS is enabled for any origin by default, so a page served from elsewhere can load tiles directly. Restrict it with `--cors https://app.example.com` or turn it off with `--cors off`.
 - **Behind a reverse proxy**: the links in TileJSON and the style are built from `X-Forwarded-Proto` and `X-Forwarded-Host` when present. To be explicit, pass `--public-url https://maps.example.com`. If you serve under a sub-path, include it in the URL.
 
