@@ -48,3 +48,6 @@ vendor/
 
 # ...except the label glyphs embedded in the map viewer
 !internal/server/web/glyphs/**/*.pbf
+
+# ...and the POI sprite sheets embedded in the binary (built by tools/spritegen)
+!internal/sprites/data/
