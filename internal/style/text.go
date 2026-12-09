@@ -145,11 +145,21 @@ func compileSymbol(l *Layer, layout map[string]json.RawMessage) error {
 			return fmt.Errorf("symbol-placement %q: want point or line", l.Placement)
 		}
 	}
-	field, err := compileTextField(layout["text-field"])
-	if err != nil {
-		return fmt.Errorf("text-field: %w", err)
+	if raw, ok := layout["text-field"]; ok {
+		field, err := compileTextField(raw)
+		if err != nil {
+			return fmt.Errorf("text-field: %w", err)
+		}
+		l.TextField = field
 	}
-	l.TextField = field
+	if err := compileIcon(l, layout); err != nil {
+		return err
+	}
+	if raw, ok := layout["text-optional"]; ok {
+		if err := json.Unmarshal(raw, &l.TextOptional); err != nil {
+			return fmt.Errorf("text-optional: %w", err)
+		}
+	}
 
 	if raw, ok := layout["text-transform"]; ok {
 		if err := json.Unmarshal(raw, &l.TextTransform); err != nil {

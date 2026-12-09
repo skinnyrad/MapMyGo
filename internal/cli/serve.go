@@ -8,10 +8,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,7 +33,9 @@ func runServe(args []string) error {
 	workers := fs.Int("render-workers", runtime.NumCPU(), "maximum number of tiles rendered at once")
 	tileSize := fs.Int("tile-size", 256, "size of rendered vector tiles in pixels")
 	noOverzoom := fs.Bool("no-overzoom", false, "do not render tiles above the file's maxzoom; show the grey no-data tile instead")
-	setUsage(fs, "Usage: mapmygo serve [flags] tiles.mbtiles|tiles.pmtiles", "Serve flags:", "style", "host", "port", "cache-mb", "render-workers", "tile-size", "no-overzoom")
+	cors := fs.String("cors", "*", `Access-Control-Allow-Origin value so other sites can load tiles ("*" for any origin, "off" to disable)`)
+	publicURL := fs.String("public-url", "", "external base URL for links in TileJSON and the style, e.g. https://maps.example.com (default: taken from the request)")
+	setUsage(fs, "Usage: mapmygo serve [flags] tiles.mbtiles|tiles.pmtiles", "Serve flags:", "style", "host", "port", "cache-mb", "render-workers", "tile-size", "no-overzoom", "cors", "public-url")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -45,6 +49,16 @@ func runServe(args []string) error {
 	}
 	if *tileSize <= 0 {
 		return errors.New("--tile-size must be positive")
+	}
+	corsOrigin := *cors
+	if strings.EqualFold(corsOrigin, "off") {
+		corsOrigin = ""
+	}
+	if *publicURL != "" {
+		u, err := url.Parse(*publicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("--public-url must be an http:// or https:// URL")
+		}
 	}
 
 	src, err := source.Open(tilesPath)
@@ -85,6 +99,8 @@ func runServe(args []string) error {
 		RenderWorkers: *workers,
 		NoOverzoom:    *noOverzoom,
 		StyleJSON:     styleJSON,
+		CORSOrigin:    corsOrigin,
+		PublicURL:     *publicURL,
 	})
 	if err != nil {
 		return err

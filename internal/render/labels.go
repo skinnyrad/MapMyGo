@@ -1,6 +1,8 @@
 package render
 
 import (
+	"fmt"
+	"image"
 	"image/color"
 	"math"
 	"strings"
@@ -11,11 +13,13 @@ import (
 	"github.com/paulmach/orb"
 	"github.com/paulmach/orb/encoding/mvt"
 	"github.com/paulmach/orb/planar"
+	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/gobold"
 	"golang.org/x/image/font/gofont/goitalic"
 	"golang.org/x/image/font/gofont/goregular"
 
+	"mapmygo/internal/sprites"
 	"mapmygo/internal/style"
 )
 
@@ -81,6 +85,9 @@ type labeler struct {
 	size   float64
 	faces  faceCache
 	placed []rect
+
+	sheet *sprites.Sheet // nil until a layer with icons is drawn
+	icons map[iconKey]image.Image
 }
 
 const labelPadding = 2.0
@@ -119,7 +126,17 @@ func (r *Renderer) drawLabels(dc *gg.Context, symbols []*style.Layer, sources []
 		return err
 	}
 	size := float64(r.tileSize)
-	lb := &labeler{dc: dc, size: size, faces: faceCache{}}
+	lb := &labeler{dc: dc, size: size, faces: faceCache{}, icons: map[iconKey]image.Image{}}
+	for _, l := range symbols {
+		if l.IconImage != nil {
+			sheet, err := sprites.Load()
+			if err != nil {
+				return fmt.Errorf("load sprites: %w", err)
+			}
+			lb.sheet = sheet
+			break
+		}
+	}
 
 	for i := len(symbols) - 1; i >= 0; i-- {
 		l := symbols[i]
@@ -128,6 +145,15 @@ func (r *Renderer) drawLabels(dc *gg.Context, symbols []*style.Layer, sources []
 			return err
 		}
 		line := l.Placement == "line"
+		if line && l.TextField == nil {
+			continue // lines carry text only
+		}
+		iconSize := 1.0
+		if l.IconImage != nil {
+			if iconSize, err = l.IconSizeAt(zoom); err != nil {
+				return err
+			}
+		}
 
 		for _, src := range sources {
 			layer, ok := src.layers[l.SourceLayer]
@@ -149,14 +175,23 @@ func (r *Renderer) drawLabels(dc *gg.Context, symbols []*style.Layer, sources []
 				if !matches(l, f, gt, zoom) {
 					continue
 				}
-				s := l.TextField(f.Properties)
+				var s string
+				if l.TextField != nil {
+					s = l.TextField(f.Properties)
+				}
 				switch l.TextTransform {
 				case "uppercase":
 					s = strings.ToUpper(s)
 				case "lowercase":
 					s = strings.ToLower(s)
 				}
-				if s == "" {
+				var icon *iconSpec
+				if l.IconImage != nil && !line && iconSize > 0 {
+					if name := l.IconImage(f.Properties, lb.sheet.Has); name != "" {
+						icon = &iconSpec{name: name, scale: iconSize}
+					}
+				}
+				if s == "" && icon == nil {
 					continue
 				}
 				txt := layerTxt
@@ -166,14 +201,17 @@ func (r *Renderer) drawLabels(dc *gg.Context, symbols []*style.Layer, sources []
 					}
 				}
 				if txt.Size <= 0 {
-					continue
+					if icon == nil {
+						continue
+					}
+					s = "" // nothing to draw as text; the icon stays
 				}
 				px := txt.Size * size / referenceSize
 				dc.SetFontFace(lb.faces.get(l.Bold, l.Italic, px))
 				if line {
 					lb.placeLines(f.Geometry, xf, s, txt)
 				} else {
-					lb.placePoints(f.Geometry, xf, s, txt, px)
+					lb.placePoints(f.Geometry, xf, s, txt, px, icon, l.TextOptional)
 				}
 			}
 		}
@@ -214,15 +252,38 @@ func labelAnchors(g orb.Geometry) []orb.Point {
 	return points(g)
 }
 
-func (lb *labeler) placePoints(g orb.Geometry, xf transform, s string, txt style.Text, px float64) {
-	lines := lb.wrap(s, txt.MaxWidth*px)
-	lineH := px * 1.2
-	var w float64
-	for _, ln := range lines {
-		lw, _ := lb.dc.MeasureString(ln)
-		w = math.Max(w, lw)
+// iconSpec is the icon a point symbol draws: a sprite name and its icon-size.
+type iconSpec struct {
+	name  string
+	scale float64
+}
+
+type iconKey struct {
+	name string
+	w, h int
+}
+
+// placePoints places a point symbol: its icon (centred on the point) and its
+// text, if any. The icon takes its collision box first. When the text does not
+// fit, the symbol is dropped, unless textOptional keeps the icon alone. A symbol
+// whose icon does not fit is dropped whole.
+func (lb *labeler) placePoints(g orb.Geometry, xf transform, s string, txt style.Text, px float64, icon *iconSpec, textOptional bool) {
+	var lines []string
+	var w, h, lineH float64
+	if s != "" {
+		lines = lb.wrap(s, txt.MaxWidth*px)
+		lineH = px * 1.2
+		for _, ln := range lines {
+			lw, _ := lb.dc.MeasureString(ln)
+			w = math.Max(w, lw)
+		}
+		h = lineH * float64(len(lines))
 	}
-	h := lineH * float64(len(lines))
+	var iw, ih float64
+	var img image.Image
+	if icon != nil {
+		img, iw, ih = lb.icon(icon)
+	}
 
 	// dx, dy move the box's centre from the anchor point, by text-anchor.
 	var dx, dy float64
@@ -243,16 +304,54 @@ func (lb *labeler) placePoints(g orb.Geometry, xf transform, s string, txt style
 
 	for _, p := range labelAnchors(g) {
 		x, y := xf.apply(p)
+		var iconBox, box rect
+		if img != nil {
+			iconBox = rect{x - iw/2, y - ih/2, x + iw/2, y + ih/2}
+			if !lb.near(iconBox) || !lb.free(iconBox) {
+				continue
+			}
+		}
 		cx, cy := x+dx, y+dy
-		box := rect{cx - w/2, cy - h/2, cx + w/2, cy + h/2}
-		if !lb.near(box) || !lb.free(box) {
+		textFits := false
+		if len(lines) > 0 {
+			box = rect{cx - w/2, cy - h/2, cx + w/2, cy + h/2}
+			textFits = lb.near(box) && lb.free(box)
+		}
+		if len(lines) > 0 && !textFits && (img == nil || !textOptional) {
 			continue
 		}
-		lb.placed = append(lb.placed, box)
-		for i, ln := range lines {
-			lb.draw(ln, cx, box.y0+(float64(i)+0.5)*lineH, 0, txt)
+		if img != nil {
+			lb.placed = append(lb.placed, iconBox)
+			lb.dc.DrawImageAnchored(img, int(math.Round(x)), int(math.Round(y)), 0.5, 0.5)
+		}
+		if textFits {
+			lb.placed = append(lb.placed, box)
+			for i, ln := range lines {
+				lb.draw(ln, cx, box.y0+(float64(i)+0.5)*lineH, 0, txt)
+			}
 		}
 	}
+}
+
+// icon returns the sprite scaled to its size on this tile, and that size in
+// pixels. The sheet is at sprites.Ratio times the style's pixel size; the output
+// is scaled again with the tile size, like every other style pixel value.
+func (lb *labeler) icon(ic *iconSpec) (image.Image, float64, float64) {
+	src := lb.sheet.Bounds(ic.name)
+	k := ic.scale * lb.size / referenceSize / sprites.Ratio
+	w, h := int(math.Round(float64(src.Dx())*k)), int(math.Round(float64(src.Dy())*k))
+	if w < 1 || h < 1 {
+		return nil, 0, 0
+	}
+	key := iconKey{ic.name, w, h}
+	img, ok := lb.icons[key]
+	if !ok {
+		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), lb.sheet.Image, src, xdraw.Over, nil)
+		img = dst
+		lb.icons[key] = img
+	}
+	return img, float64(w), float64(h)
 }
 
 func (lb *labeler) placeLines(g orb.Geometry, xf transform, s string, txt style.Text) {

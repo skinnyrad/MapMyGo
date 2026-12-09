@@ -32,6 +32,8 @@ type Config struct {
 	RenderWorkers int
 	NoOverzoom    bool   // serve the placeholder above the source's maxzoom instead of re-rendering
 	StyleJSON     []byte // style document served to the vector viewer at /style.json
+	CORSOrigin    string // Access-Control-Allow-Origin value ("*" for any); empty disables CORS
+	PublicURL     string // external base URL used in generated links; empty derives it from the request
 }
 
 type Server struct {
@@ -45,6 +47,8 @@ type Server struct {
 	sem         chan struct{}
 	noOverzoom  bool
 	styleJSON   []byte
+	corsOrigin  string
+	publicURL   string
 }
 
 func New(cfg Config) (*Server, error) {
@@ -77,13 +81,15 @@ func New(cfg Config) (*Server, error) {
 		sem:         make(chan struct{}, workers),
 		noOverzoom:  cfg.NoOverzoom,
 		styleJSON:   cfg.StyleJSON,
+		corsOrigin:  cfg.CORSOrigin,
+		publicURL:   strings.TrimRight(cfg.PublicURL, "/"),
 	}, nil
 }
 
 func (s *Server) Router() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), gin.Logger())
+	r.Use(gin.Recovery(), gin.Logger(), corsMiddleware(s.corsOrigin))
 	r.GET("/tiles/:z/:x/:y", s.tile)
 	r.GET("/tilejson.json", s.tileJSON)
 	s.registerVector(r)
@@ -291,10 +297,6 @@ func writePNG(c *gin.Context, png []byte) {
 }
 
 func (s *Server) tileJSON(c *gin.Context) {
-	scheme := "http"
-	if c.Request.TLS != nil {
-		scheme = "https"
-	}
 	ext := string(s.meta.Format)
 	if s.meta.Format.IsVector() {
 		ext = "png"
@@ -302,7 +304,7 @@ func (s *Server) tileJSON(c *gin.Context) {
 	doc := gin.H{
 		"tilejson": "3.0.0",
 		"name":     s.meta.Name,
-		"tiles":    []string{fmt.Sprintf("%s://%s/tiles/{z}/{x}/{y}.%s", scheme, c.Request.Host, ext)},
+		"tiles":    []string{fmt.Sprintf("%s/tiles/{z}/{x}/{y}.%s", s.baseURL(c), ext)},
 		"minzoom":  s.meta.MinZoom,
 		"maxzoom":  s.meta.MaxZoom,
 		"bounds":   s.meta.Bounds,

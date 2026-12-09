@@ -2516,8 +2516,36 @@
         "text-anchor": "top",
         "text-offset": [
           0,
+          0.9
+        ],
+        "icon-image": [
+          "coalesce",
+          [
+            "image",
+            [
+              "get",
+              "class"
+            ]
+          ],
+          [
+            "image",
+            "marker"
+          ]
+        ],
+        "icon-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          0.5,
+          18,
           0.7
-        ]
+        ],
+        "text-optional": true
       },
       "paint": {
         "text-color": "#666666",
@@ -2560,8 +2588,36 @@
         "text-anchor": "top",
         "text-offset": [
           0,
+          0.9
+        ],
+        "icon-image": [
+          "coalesce",
+          [
+            "image",
+            [
+              "get",
+              "class"
+            ]
+          ],
+          [
+            "image",
+            "marker"
+          ]
+        ],
+        "icon-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          15,
+          0.5,
+          18,
           0.7
-        ]
+        ],
+        "text-optional": true
       },
       "paint": {
         "text-color": "#555555",

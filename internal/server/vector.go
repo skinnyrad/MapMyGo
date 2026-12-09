@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"mapmygo/internal/source"
+	"mapmygo/internal/sprites"
 )
 
 const vectorSourceID = "mapmygo"
@@ -38,14 +39,7 @@ func (s *Server) registerVector(r *gin.Engine) {
 	r.GET("/vector.json", s.vectorJSON)
 	r.GET("/style.json", s.styleDoc)
 	r.GET("/fonts/:stack/:range", s.glyph)
-}
-
-func baseURL(c *gin.Context) string {
-	scheme := "http"
-	if c.Request.TLS != nil {
-		scheme = "https"
-	}
-	return scheme + "://" + c.Request.Host
+	r.GET("/sprites/:name", s.sprite)
 }
 
 // vectorRaw returns the stored tile unchanged; MapLibre overzooms by itself.
@@ -83,7 +77,7 @@ func (s *Server) vectorJSON(c *gin.Context) {
 	doc := gin.H{
 		"tilejson":      "3.0.0",
 		"name":          s.meta.Name,
-		"tiles":         []string{baseURL(c) + "/vector/{z}/{x}/{y}.pbf"},
+		"tiles":         []string{s.baseURL(c) + "/vector/{z}/{x}/{y}.pbf"},
 		"minzoom":       s.meta.MinZoom,
 		"maxzoom":       s.meta.MaxZoom,
 		"bounds":        s.meta.Bounds,
@@ -103,7 +97,7 @@ func (s *Server) styleDoc(c *gin.Context) {
 		c.String(http.StatusInternalServerError, fmt.Sprintf("style: %v", err))
 		return
 	}
-	base := baseURL(c)
+	base := s.baseURL(c)
 	sources, _ := doc["sources"].(map[string]any)
 	if sources == nil {
 		sources = map[string]any{}
@@ -111,6 +105,7 @@ func (s *Server) styleDoc(c *gin.Context) {
 	sources[vectorSourceID] = map[string]any{"type": "vector", "url": base + "/vector.json"}
 	doc["sources"] = sources
 	doc["glyphs"] = base + "/fonts/{fontstack}/{range}.pbf"
+	doc["sprite"] = base + "/sprites/sprite"
 	layers, _ := doc["layers"].([]any)
 	// The renderer evaluates the style at the tile zoom; MapLibre at a zoom that
 	// is log2(512/tileSize) lower for the same scale. Shift the style's zoom
@@ -168,6 +163,32 @@ func (s *Server) glyph(c *gin.Context) {
 		return
 	}
 	c.Data(http.StatusOK, "application/x-protobuf", data)
+}
+
+// spriteFiles are the sprite sheets MapLibre may ask for: the sprite URL in the
+// style plus an optional "@2x" and ".json" or ".png". Anything else is a 404.
+var spriteFiles = map[string]string{
+	"sprite.json":    "application/json",
+	"sprite@2x.json": "application/json",
+	"sprite.png":     "image/png",
+	"sprite@2x.png":  "image/png",
+}
+
+// sprite serves the embedded icon sheets (package sprites, built by tools/spritegen).
+func (s *Server) sprite(c *gin.Context) {
+	name := c.Param("name")
+	ctype, ok := spriteFiles[name]
+	if !ok {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	data, err := sprites.Read(name)
+	if err != nil {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	c.Header("Cache-Control", "public, max-age=86400")
+	c.Data(http.StatusOK, ctype, data)
 }
 
 // shiftStyleZoom lowers every zoom value in the layers by shift: layer

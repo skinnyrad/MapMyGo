@@ -232,7 +232,7 @@ func TestSymbolLayerTextField(t *testing.T) {
 	st, err := Parse([]byte(`{"version":8,"layers":[
 		{"id":"a","type":"symbol","source-layer":"place","layout":{"text-field":"{name}"}},
 		{"id":"b","type":"symbol","source-layer":"place","layout":{"text-field":["coalesce",["get","name"],["get","name:latin"]],"text-transform":"uppercase","symbol-placement":"line"}},
-		{"id":"c","type":"symbol","source-layer":"place","layout":{"icon-image":"x"}}
+		{"id":"c","type":"symbol","source-layer":"place","layout":{"text-size":10}}
 	]}`))
 	if err != nil {
 		t.Fatal(err)

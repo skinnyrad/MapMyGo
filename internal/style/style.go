@@ -14,8 +14,8 @@ import (
 var defaultStyle []byte
 
 // Style is the subset of a Mapbox GL / MapLibre style (version 8) that the
-// renderer understands. Unsupported layer types (and symbol layers with no text-field, since icons
-// are not drawn) are recorded in Skipped.
+// renderer understands. Unsupported layer types (and symbol layers with neither a
+// text-field nor an icon-image) are recorded in Skipped.
 type Style struct {
 	Name    string
 	Layers  []*Layer
@@ -37,6 +37,10 @@ type Layer struct {
 	TextField     func(map[string]any) string // the label for a feature's properties
 	TextTransform string                      // "uppercase", "lowercase", or ""
 	Bold, Italic  bool
+
+	// TextField is nil on a symbol layer that only draws icons.
+	TextOptional bool      // text-optional: keep the icon when its text does not fit
+	IconImage    IconField // icon-image; nil when the layer draws no icons
 
 	visible bool
 	paint   map[string]json.RawMessage
@@ -232,8 +236,8 @@ func Parse(data []byte) (*Style, error) {
 			s.Skipped = append(s.Skipped, fmt.Sprintf("%s (%s)", rl.ID, rl.Type))
 			continue
 		}
-		if rl.Type == "symbol" && rl.Layout["text-field"] == nil {
-			s.Skipped = append(s.Skipped, fmt.Sprintf("%s (symbol without text-field)", rl.ID))
+		if rl.Type == "symbol" && rl.Layout["text-field"] == nil && rl.Layout["icon-image"] == nil {
+			s.Skipped = append(s.Skipped, fmt.Sprintf("%s (symbol without text-field or icon-image)", rl.ID))
 			continue
 		}
 		l, err := compileLayer(rl)
