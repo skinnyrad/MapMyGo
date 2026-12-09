@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -52,12 +51,12 @@ func runCreate(args []string) error {
 	}
 	if cf.generating() {
 		if len(positional) > 0 {
-			return errors.New("--generate-config takes no input files")
+			return usageErr(fs, "--generate-config takes no input files")
 		}
 		return generateConfig(cf, "Generate config file", "output", "name", "attribution", "min_zoom", "max_zoom", "layers", "workers", "batch_size", "memory_limit")
 	}
 	if len(positional) == 0 {
-		return errors.New("give at least one input: mapmygo create [flags] a.osm.pbf [more.osm.pbf] [water.shp]")
+		return usageErr(fs, "")
 	}
 	if *cpuProfile != "" {
 		pf, err := os.Create(*cpuProfile)
@@ -73,10 +72,10 @@ func runCreate(args []string) error {
 	for _, p := range positional {
 		k, err := inputs.Detect(p)
 		if err != nil {
-			return err
+			return usageErr(fs, "%v", err)
 		}
 		if k != inputs.PBF && k != inputs.Shapefile {
-			return fmt.Errorf("create takes OSM PBF files and ocean polygons; %s is %s", p, k)
+			return usageErr(fs, "create takes OSM PBF files and ocean polygons; %s is %s", p, k)
 		}
 	}
 
@@ -120,7 +119,7 @@ func runCreate(args []string) error {
 	}
 
 	if err := cfg.Validate(); err != nil {
-		return err
+		return usageErr(fs, "%v", err)
 	}
 	if err := cf.saveTo(cfg); err != nil {
 		return err
@@ -129,7 +128,7 @@ func runCreate(args []string) error {
 		cfg.Output = config.DefaultOutput
 	}
 	if _, err := os.Stat(cfg.Output); err == nil {
-		return fmt.Errorf("%s already exists; choose another --output", cfg.Output)
+		return usageErr(fs, "%s already exists; choose another --output", cfg.Output)
 	}
 	return create.Run(create.Options{
 		Inputs: positional,
@@ -153,7 +152,7 @@ func generateConfig(cf configFlags, title string, names ...string) error {
 		return err
 	}
 	if err := cfg.Validate(); err != nil {
-		return err
+		return usageErr(cf.fs, "%v", err)
 	}
 	if err := config.Save(*cf.generate, cfg); err != nil {
 		return err

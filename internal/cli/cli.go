@@ -23,8 +23,13 @@ Generic flags:
   -h, --help      show a help message
   -v, --version   show the version of mapmygo`
 
-// Run executes the command named by args[0].
+// Run executes the command named by args[0]. Incorrect use prints the help of
+// the command and returns an *ExitError; so does Ctrl-C in a menu.
 func Run(args []string) error {
+	return finish(run(args))
+}
+
+func run(args []string) error {
 	if len(args) < 1 {
 		fmt.Println(usageText)
 		return nil
@@ -51,9 +56,9 @@ func Run(args []string) error {
 		return runServe(args)
 	}
 	if strings.HasSuffix(args[0], ".mbtiles") || strings.HasSuffix(args[0], ".pmtiles") {
-		return fmt.Errorf("file not found: %s", args[0])
+		return runServe(args) // reports the missing file with serve's help
 	}
-	return fmt.Errorf("unknown command %q (run mapmygo help)", args[0])
+	return usageErr(nil, "unknown command %q", args[0])
 }
 
 // parseArgs parses flags that may appear before, between, or after the
@@ -62,7 +67,10 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	var positional []string
 	for {
 		if err := fs.Parse(args); err != nil {
-			return nil, err
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, err
+			}
+			return nil, errUsageShown // the flag package has printed the problem and the help
 		}
 		if f := fs.Lookup("version"); f != nil && f.Value.String() == "true" {
 			fmt.Println("mapmygo", version())
@@ -79,12 +87,14 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 
 // configFlags are the config-file flags shared by create, add, and modify.
 type configFlags struct {
+	fs                        *flag.FlagSet
 	use, load, save, generate *string
 	defaults                  *bool
 }
 
 func addConfigFlags(fs *flag.FlagSet, generate bool) configFlags {
 	c := configFlags{
+		fs:   fs,
 		use:  stringFlag(fs, "config", "c", "run with settings from this YAML file, without opening the menu"),
 		load: stringFlag(fs, "load-config", "l", "open the menu with settings loaded from this YAML file"),
 		save: stringFlag(fs, "save-config", "s", "save the final settings to this YAML file"),
@@ -114,13 +124,13 @@ func (c configFlags) generating() bool { return c.generate != nil && *c.generate
 // or the defaults.
 func (c configFlags) config() (config.Config, error) {
 	if *c.use != "" && *c.load != "" {
-		return config.Config{}, errors.New("use --config or --load-config, not both")
+		return config.Config{}, usageErr(c.fs, "use --config or --load-config, not both")
 	}
 	if *c.defaults && (*c.use != "" || *c.load != "" || c.generating()) {
-		return config.Config{}, errors.New("--default-config cannot be combined with --config, --load-config, or --generate-config")
+		return config.Config{}, usageErr(c.fs, "--default-config cannot be combined with --config, --load-config, or --generate-config")
 	}
 	if c.generating() && *c.use != "" {
-		return config.Config{}, errors.New("--generate-config cannot be combined with --config")
+		return config.Config{}, usageErr(c.fs, "--generate-config cannot be combined with --config")
 	}
 	switch {
 	case *c.use != "":

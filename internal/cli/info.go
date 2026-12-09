@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"flag"
 	"os"
 
@@ -18,7 +17,7 @@ func runInfo(args []string) error {
 		return err
 	}
 	if len(positional) != 1 {
-		return errors.New("usage: mapmygo info [flags] file")
+		return usageErr(fs, "")
 	}
 	return info.Run(os.Stdout, positional[0], *all)
 }

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -24,12 +23,12 @@ func runModify(args []string) error {
 		return err
 	}
 	if len(positional) != 1 {
-		return errors.New("usage: mapmygo modify [flags] target.mbtiles")
+		return usageErr(fs, "")
 	}
 	target := positional[0]
 
 	if _, err := inputs.Require(target, inputs.MBTiles); err != nil {
-		return fmt.Errorf("modify needs an MBTiles file: %w", err)
+		return usageErr(fs, "modify needs an MBTiles file: %v", err)
 	}
 
 	cfg, err := cf.config()
@@ -66,7 +65,7 @@ func runModify(args []string) error {
 	}
 
 	if err := cfg.Validate(); err != nil {
-		return err
+		return usageErr(fs, "%v", err)
 	}
 	if err := cf.saveTo(cfg); err != nil {
 		return err
@@ -76,7 +75,7 @@ func runModify(args []string) error {
 		return err
 	}
 	if len(rules) == 0 {
-		return errors.New("no modify rules: add a modify section to the config, or use -i")
+		return usageErr(fs, "no modify rules: add a modify section to the config and pass it with -c or -l")
 	}
 
 	start := time.Now()

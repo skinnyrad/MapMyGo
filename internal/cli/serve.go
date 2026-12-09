@@ -41,14 +41,14 @@ func runServe(args []string) error {
 		return err
 	}
 	if len(positional) != 1 {
-		return errors.New("usage: mapmygo serve [flags] tiles.mbtiles|tiles.pmtiles (or just: mapmygo tiles.mbtiles)")
+		return usageErr(fs, "")
 	}
 	tilesPath := positional[0]
 	if _, err := inputs.Require(tilesPath, inputs.MBTiles, inputs.PMTiles); err != nil {
-		return err
+		return usageErr(fs, "%v", err)
 	}
 	if *tileSize <= 0 {
-		return errors.New("--tile-size must be positive")
+		return usageErr(fs, "--tile-size must be positive")
 	}
 	corsOrigin := *cors
 	if strings.EqualFold(corsOrigin, "off") {
@@ -57,7 +57,7 @@ func runServe(args []string) error {
 	if *publicURL != "" {
 		u, err := url.Parse(*publicURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return errors.New("--public-url must be an http:// or https:// URL")
+			return usageErr(fs, "--public-url must be an http:// or https:// URL")
 		}
 	}
 
@@ -125,6 +125,9 @@ func runServe(args []string) error {
 
 	select {
 	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
 		return err
 	case <-ctx.Done():
 	}

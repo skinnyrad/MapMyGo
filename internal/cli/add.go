@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"errors"
 	"flag"
-	"fmt"
 
 	"mapmygo/internal/add"
 	"mapmygo/internal/inputs"
@@ -35,26 +33,26 @@ func runAdd(args []string) error {
 	}
 	if cf.generating() {
 		if len(positional) > 0 {
-			return errors.New("--generate-config takes no input files")
+			return usageErr(fs, "--generate-config takes no input files")
 		}
 		return generateConfig(cf, "Generate config file", "on_conflict", "workers", "batch_size")
 	}
 	if len(positional) < 2 {
-		return errors.New("usage: mapmygo add [flags] target.mbtiles source.osm.pbf [water.shp ...]")
+		return usageErr(fs, "")
 	}
 	target, sources := positional[0], positional[1:]
 
 	if _, err := inputs.Require(target, inputs.MBTiles); err != nil {
-		return fmt.Errorf("the first file must be an MBTiles file to add to: %w", err)
+		return usageErr(fs, "the first file must be an MBTiles file to add to: %v", err)
 	}
 	hasPBF := false
 	for _, s := range sources {
 		k, err := inputs.Detect(s)
 		if err != nil {
-			return err
+			return usageErr(fs, "%v", err)
 		}
 		if k != inputs.PBF && k != inputs.Shapefile {
-			return fmt.Errorf("add takes OSM PBF files and ocean polygons; %s is %s", s, k)
+			return usageErr(fs, "add takes OSM PBF files and ocean polygons; %s is %s", s, k)
 		}
 		hasPBF = hasPBF || k == inputs.PBF
 	}
@@ -89,12 +87,12 @@ func runAdd(args []string) error {
 		case add.OceanRegional, add.OceanBounded, add.OceanWorldwide:
 			oceanScope = *oceanArea
 		default:
-			return fmt.Errorf("--ocean-area must be regional, bounded or worldwide, not %q", *oceanArea)
+			return usageErr(fs, "--ocean-area must be regional, bounded or worldwide, not %q", *oceanArea)
 		}
 	}
 	oceanWorldZoom := *oceanZoom
 	if oceanWorldZoom < 0 || oceanWorldZoom > 30 {
-		return fmt.Errorf("--ocean-world-zoom must be between 0 and 30, not %d", oceanWorldZoom)
+		return usageErr(fs, "--ocean-world-zoom must be between 0 and 30, not %d", oceanWorldZoom)
 	}
 	if set["on-conflict"] {
 		cfg.OnConflict = *onConflict
@@ -126,7 +124,7 @@ func runAdd(args []string) error {
 	}
 
 	if err := cfg.Validate(); err != nil {
-		return err
+		return usageErr(fs, "%v", err)
 	}
 	if err := cf.saveTo(cfg); err != nil {
 		return err
