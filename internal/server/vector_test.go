@@ -164,6 +164,7 @@ func TestViewerPages(t *testing.T) {
 		"/raster":                          "leaflet.js",
 		"/static/maplibre/maplibre-gl.js":  "maplibre",
 		"/static/maplibre/maplibre-gl.css": "maplibregl",
+		"/static/favicon.svg":              "prefers-color-scheme",
 	} {
 		resp, body := getRaw(t, ts.URL+p)
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), want) {

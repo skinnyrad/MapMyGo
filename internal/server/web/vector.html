@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MapMyGo (vector)</title>
+<title>MapMyGo</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/maplibre/maplibre-gl.css">
 <style>
   html, body, #map { height: 100%; margin: 0; }
@@ -30,7 +31,6 @@
     showErr('Failed to load /vector.json: ' + e);
     return;
   }
-  document.title = (tj.name ? tj.name + ' – ' : '') + 'MapMyGo (vector)';
 
   // The hash is shared with the raster (Leaflet) page, whose zoom is relative to
   // 256px tiles; MapLibre's is relative to 512px tiles, hence the +1 / -1.

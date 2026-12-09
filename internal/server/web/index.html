@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MapMyGo</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/leaflet/leaflet.css">
 <style>
   html, body, #map { height: 100%; margin: 0; }
@@ -31,7 +32,6 @@
   }
   // The MapLibre viewer only exists for vector sources.
   fetch('/vector.json').then(r => { if (r.ok) document.getElementById('switch').style.display = ''; }).catch(() => {});
-  document.title = tj.name ? tj.name + ' – MapMyGo' : 'MapMyGo';
 
   const tileSize = tj.tileSize || 256;
   // Leaflet requests z + zoomOffset, so 512px tiles need a -1 offset and
