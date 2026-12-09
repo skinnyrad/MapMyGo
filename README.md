@@ -25,12 +25,19 @@ Download the archive for your system from the [latest release](https://github.co
 
 | System | Archive |
 |---|---|
-| Linux, x86-64 | `mapmygo_vX.X.X_linux_amd64.tar.gz` |
-| Linux, arm64 | `mapmygo_vX.X.X_linux_arm64.tar.gz` |
-| macOS, Intel | `mapmygo_vX.X.X_macos_amd64.tar.gz` |
-| macOS, Apple silicon | `mapmygo_vX.X.X_macos_arm64.tar.gz` |
-| Windows, x86-64 | `mapmygo_vX.X.X_windows_amd64.zip` |
-| Windows, arm64 | `mapmygo_vX.X.X_windows_arm64.zip` |
+| Linux, x86-64 | `mapmygo_linux_amd64.tar.gz` |
+| Linux, arm64 | `mapmygo_linux_arm64.tar.gz` |
+| macOS, Intel | `mapmygo_macos_amd64.tar.gz` |
+| macOS, Apple silicon | `mapmygo_macos_arm64.tar.gz` |
+| Windows, x86-64 | `mapmygo_windows_amd64.zip` |
+| Windows, arm64 | `mapmygo_windows_arm64.zip` |
+
+The names carry no version, so a fixed URL always fetches the newest release, for scripts:
+
+```sh
+curl -fsSL https://github.com/skinnyrad/MapMyGo/releases/latest/download/mapmygo_linux_amd64.tar.gz | tar -xz mapmygo
+./mapmygo --version
+```
 
 Each release has a `checksums.txt` with SHA-256 sums. The binaries are not code-signed or notarized, so macOS and Windows may warn the first time you run one.
 

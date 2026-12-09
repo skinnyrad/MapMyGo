@@ -59,7 +59,9 @@ jobs:
             archive: zip
 
     env:
-      NAME: mapmygo_${{ github.ref_name }}_${{ matrix.os_name }}_${{ matrix.goarch }}
+      # No version in the name, so https://github.com/<repo>/releases/latest/download/<name>
+      # always points at the newest release.
+      NAME: mapmygo_${{ matrix.os_name }}_${{ matrix.goarch }}
 
     steps:
       - uses: actions/checkout@v4
