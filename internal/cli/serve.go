@@ -134,11 +134,15 @@ func runServe(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.Serve(ln) }()
-	slog.Info("serving tiles", "url", fmt.Sprintf("http://%s/tiles/{z}/{x}/{y}", addr))
-	slog.Info("map viewer", "url", fmt.Sprintf("http://%s/", addr))
-	if meta.Format.IsVector() {
-		slog.Info("raster viewer", "url", fmt.Sprintf("http://%s/raster", addr))
+	// The labels share a width so the URLs start in the same column.
+	endpoint := func(label, path string) {
+		slog.Info(fmt.Sprintf("%-12s", label), "url", "http://"+addr+path)
 	}
+	endpoint("raster tiles", "/tiles/{z}/{x}/{y}")
+	if meta.Format.IsVector() {
+		endpoint("vector tiles", "/vector/{z}/{x}/{y}")
+	}
+	endpoint("map viewer", "/")
 
 	select {
 	case err := <-errCh:

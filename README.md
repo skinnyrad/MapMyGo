@@ -1,4 +1,13 @@
-# MapMyGo
+<h1 align="center">MapMyGo</h1>
+
+<p align="center">
+  <img src="internal/server/web/favicon.svg" alt="MapMyGo" width="200" height="200">
+</p>
+
+<p align="center">
+  <a href="https://github.com/skinnyrad/MapMyGo/actions/workflows/ci.yml"><img src="https://github.com/skinnyrad/MapMyGo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/skinnyrad/MapMyGo/releases/latest"><img src="https://img.shields.io/github/v/release/skinnyrad/MapMyGo" alt="Latest release"></a>
+</p>
 
 A local map pipeline in one binary. MapMyGo takes OpenStreetMap data from download to a running tile server, with nothing to install besides itself:
 
@@ -12,7 +21,20 @@ It was built to give tools like [Kismet](https://www.kismetwireless.net/) a loca
 
 ## Install
 
-Requires Go 1.26 or newer. There is no CGO dependency (SQLite is pure Go).
+Download the archive for your system from the [latest release](https://github.com/skinnyrad/MapMyGo/releases/latest), unpack it, and run `mapmygo`. Builds are published for:
+
+| System | Archive |
+|---|---|
+| Linux, x86-64 | `mapmygo_vX.X.X_linux_amd64.tar.gz` |
+| Linux, arm64 | `mapmygo_vX.X.X_linux_arm64.tar.gz` |
+| macOS, Intel | `mapmygo_vX.X.X_macos_amd64.tar.gz` |
+| macOS, Apple silicon | `mapmygo_vX.X.X_macos_arm64.tar.gz` |
+| Windows, x86-64 | `mapmygo_vX.X.X_windows_amd64.zip` |
+| Windows, arm64 | `mapmygo_vX.X.X_windows_arm64.zip` |
+
+Each release has a `checksums.txt` with SHA-256 sums. The binaries are not code-signed or notarized, so macOS and Windows may warn the first time you run one.
+
+To build from source instead, you need Go 1.26 or newer. There is no CGO dependency (SQLite is pure Go):
 
 ```sh
 go build -o mapmygo .
