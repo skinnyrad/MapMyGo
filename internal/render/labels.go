@@ -354,6 +354,10 @@ func (lb *labeler) icon(ic *iconSpec) (image.Image, float64, float64) {
 	return img, float64(w), float64(h)
 }
 
+// lineLabelSpacing is the distance between repeated labels on a line, in style
+// pixels (MapLibre's default symbol-spacing).
+const lineLabelSpacing = 250.0
+
 func (lb *labeler) placeLines(g orb.Geometry, xf transform, s string, txt style.Text) {
 	var lines []orb.LineString
 	switch v := g.(type) {
@@ -363,37 +367,85 @@ func (lb *labeler) placeLines(g orb.Geometry, xf transform, s string, txt style.
 		lines = v
 	}
 	w, h := lb.dc.MeasureString(s)
+	spacing := lineLabelSpacing * lb.size / referenceSize
 	for _, ls := range lines {
 		pts := make([][2]float64, len(ls))
 		for i, p := range ls {
 			pts[i][0], pts[i][1] = xf.apply(p)
 		}
-		cx, cy, angle, ok := alongLine(pts, w)
-		if !ok {
+		// Labels are spread over the whole line, not just the part on this tile,
+		// so that each tile puts a road's name in the same places.
+		total := pathLength(pts)
+		if total < w*1.1 {
 			continue
 		}
-		cos, sin := math.Abs(math.Cos(angle)), math.Abs(math.Sin(angle))
-		hw, hh := cos*w/2+sin*h/2, sin*w/2+cos*h/2
-		box := rect{cx - hw, cy - hh, cx + hw, cy + hh}
-		if !lb.near(box) || !lb.free(box) {
-			continue
+		n := math.Max(1, math.Floor(total/spacing))
+		step := total / n
+		for i := 0; i < int(n); i++ {
+			// The label goes at the middle of its share of the line. When that spot
+			// is taken, nearby spots on the same stretch are tried, in a fixed order
+			// so that neighbouring tiles choose alike.
+			for _, shift := range lineLabelShifts {
+				mid := (float64(i) + 0.5 + shift) * step
+				if mid-w/2 < 0 || mid+w/2 > total {
+					continue
+				}
+				cx, cy, angle := alongLine(pts, mid, w)
+				boxes := lineBoxes(cx, cy, angle, w, h)
+				if !lb.freeAll(boxes) {
+					continue
+				}
+				lb.placed = append(lb.placed, boxes...)
+				lb.draw(s, cx, cy, angle, txt)
+				break
+			}
 		}
-		lb.placed = append(lb.placed, box)
-		lb.draw(s, cx, cy, angle, txt)
 	}
 }
 
-// alongLine finds where text of width w fits along pts, centred on the line. It
-// uses the whole line, not just the part on this tile, so each tile puts a
-// road's name in the same place. It returns the centre and the angle of the
-// text, turned so it never reads upside down.
-func alongLine(pts [][2]float64, w float64) (cx, cy, angle float64, ok bool) {
-	total := pathLength(pts)
-	if total < w*1.1 {
-		return 0, 0, 0, false
+// lineLabelShifts are the places tried for a line label, as fractions of the
+// stretch of line it belongs to, measured from the middle of that stretch.
+var lineLabelShifts = []float64{0, 0.2, -0.2, 0.4, -0.4}
+
+// lineBoxes covers rotated text with a row of small squares along its baseline,
+// for collision tests. One box around the whole text would, for text at a steep
+// angle, take in a large empty area and push neighbouring labels out.
+func lineBoxes(cx, cy, angle, w, h float64) []rect {
+	n := int(math.Ceil(w / h))
+	if n < 1 {
+		n = 1
 	}
-	x0, y0 := pointAt(pts, total/2-w/2)
-	x1, y1 := pointAt(pts, total/2+w/2)
+	step := w / float64(n)
+	half := math.Max(h, step) / 2
+	boxes := make([]rect, n)
+	for i := range boxes {
+		t := (float64(i)+0.5)*step - w/2
+		x, y := cx+t*math.Cos(angle), cy+t*math.Sin(angle)
+		boxes[i] = rect{x - half, y - half, x + half, y + half}
+	}
+	return boxes
+}
+
+// freeAll reports whether every box is clear of placed labels, and at least one
+// is close enough to this tile to matter (see near).
+func (lb *labeler) freeAll(boxes []rect) bool {
+	anyNear := false
+	for _, b := range boxes {
+		if lb.near(b) {
+			anyNear = true
+		}
+		if !lb.free(b) {
+			return false
+		}
+	}
+	return anyNear
+}
+
+// alongLine returns the centre and angle of text of width w centred a distance
+// mid along pts. The angle is turned so the text never reads upside down.
+func alongLine(pts [][2]float64, mid, w float64) (cx, cy, angle float64) {
+	x0, y0 := pointAt(pts, mid-w/2)
+	x1, y1 := pointAt(pts, mid+w/2)
 	angle = math.Atan2(y1-y0, x1-x0)
 	if angle > math.Pi/2 || angle < -math.Pi/2 {
 		angle += math.Pi
@@ -401,7 +453,7 @@ func alongLine(pts [][2]float64, w float64) (cx, cy, angle float64, ok bool) {
 			angle -= 2 * math.Pi
 		}
 	}
-	return (x0 + x1) / 2, (y0 + y1) / 2, angle, true
+	return (x0 + x1) / 2, (y0 + y1) / 2, angle
 }
 
 func pathLength(pts [][2]float64) float64 {
